@@ -30,7 +30,7 @@ NOMENTION = discord.AllowedMentions.none()
 VIDEO_EXT = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 USER_MESSAGE_TYPES = (discord.MessageType.default, discord.MessageType.reply)
-PANEL_DESTS = 5  # destinations listed with thumbnails on the panel
+PANEL_TEXT_BUDGET = 3500  # characters of the destination list on the panel (Discord limit ~4000 per message)
 CLEAR_PASSWORD = os.getenv("CLEAR_PASSWORD", "admin")
 ACCENT = discord.Colour.from_rgb(124, 92, 255)
 INFO_IMAGE = os.path.join(BASE_DIR, "assets", "info.png")
@@ -338,15 +338,9 @@ class MetaBot(commands.Bot):
 
     # ---- the panel and the info message (both live in the admin channel, info above panel)
     async def render_panel(self):
-        """Builds the panel layout plus the thumbnail files it references."""
+        """Builds the panel layout (a compact list of every destination; no image files needed)."""
         dests = self.db.destinations()
         files, thumbs = [], {}
-        for d in dests[:PANEL_DESTS]:
-            if d["image_message_id"]:
-                got = await self.fetch_image(d["image_channel_id"], d["image_message_id"])
-                if got:
-                    thumbs[d["id"]] = self.make_file(f"dest{d['id']}", got)
-                    files.append(thumbs[d["id"]])
         counts = {d["id"]: (self.db.count_runs(d["id"]), self.db.count_notes(d["id"]),
                             self.db.count_posts(d["id"])) for d in dests}
         return PanelLayout(dests, counts, thumbs), files
@@ -748,16 +742,19 @@ class PanelLayout(discord.ui.LayoutView):
                                        f" · {describe(*totals)}"),
                 discord.ui.Separator()]
         if dests:
-            for d in dests[:PANEL_DESTS]:
-                link = f"<#{d['thread_id']}>" if d["thread_id"] else "no thread yet"
-                text = (f"### {discord.utils.escape_markdown(d['name'])}\n"
+            # One compact line per destination, all of them. Discord allows ~4000 characters of text per
+            # message, so a very long list is cut with "+N more" (about 50-60 destinations fit).
+            lines, used, budget = [], 0, PANEL_TEXT_BUDGET
+            for n, d in enumerate(dests):
+                link = f"<#{d['thread_id']}>" if d["thread_id"] else "*no thread yet*"
+                line = (f"**{discord.utils.escape_markdown(d['name'])}** · "
                         f"{describe(*counts.get(d['id'], (0, 0, 0)))} · {link}")
-                if d["id"] in thumbs:
-                    kids.append(discord.ui.Section(text, accessory=discord.ui.Thumbnail(thumbs[d["id"]])))
-                else:
-                    kids.append(discord.ui.TextDisplay(text))
-            if len(dests) > PANEL_DESTS:
-                kids.append(discord.ui.TextDisplay(f"-# +{len(dests) - PANEL_DESTS} more destinations"))
+                if used + len(line) + 1 > budget:
+                    lines.append(f"-# +{len(dests) - n} more destinations")
+                    break
+                lines.append(line)
+                used += len(line) + 1
+            kids.append(discord.ui.TextDisplay("\n".join(lines)))
         else:
             kids.append(discord.ui.TextDisplay(
                 "No destinations yet. Use **Create a thread** or **Link a thread**."))
@@ -841,15 +838,29 @@ async def open_picker(interaction, callback, prompt="Pick a destination:"):
 
 
 class DestPicker(StaffView):
-    def __init__(self, callback, exclude=()):
+    """Destination menu. Discord menus hold 25 options, so longer lists get ◀ ▶ page buttons."""
+
+    def __init__(self, callback, exclude=(), page=0):
         super().__init__()
-        self.callback = callback
+        self.callback, self.exclude, self.page = callback, exclude, page
+        dests = [d for d in bot.db.destinations() if d["id"] not in exclude]
+        last = max(0, (len(dests) - 1) // 25)
+        self.page = page = min(page, last)
         opts = [discord.SelectOption(label=d["name"][:100], value=str(d["id"]))
-                for d in bot.db.destinations() if d["id"] not in exclude][:25]
-        sel = discord.ui.Select(placeholder="Destination", options=opts)
+                for d in dests[page * 25:(page + 1) * 25]]
+        sel = discord.ui.Select(placeholder=f"Destination (page {page + 1}/{last + 1})" if last else
+                                "Destination", options=opts)
         sel.callback = self.picked
         self.sel = sel
         self.add_item(sel)
+        if last:
+            for label, delta, off in (("◀", -1, page == 0), ("▶", 1, page == last)):
+                b = discord.ui.Button(label=label, disabled=off)
+                b.callback = partial(self.turn, delta)
+                self.add_item(b)
+
+    async def turn(self, delta, interaction):
+        await interaction.response.edit_message(view=DestPicker(self.callback, self.exclude, self.page + delta))
 
     async def picked(self, interaction):
         await self.callback(interaction, int(self.sel.values[0]))
