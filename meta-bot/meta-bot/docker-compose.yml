@@ -1,0 +1,14 @@
+services:
+  meta-bot:
+    build: .
+    image: meta-bot
+    container_name: meta-bot
+    restart: unless-stopped        # starts again after a crash or a server reboot
+    env_file: .env                 # DISCORD_TOKEN, channel ids, ...
+    volumes:
+      - ./data:/data               # meta.db (the bot's memory) and temporary video files
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
