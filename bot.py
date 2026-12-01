@@ -159,9 +159,27 @@ async def staff_only(interaction: discord.Interaction) -> bool:
     return True
 
 
+def describe_forbidden(error: Exception) -> str:
+    """For a 403: which request and which channel/thread the bot could not reach."""
+    err = getattr(error, "original", error)
+    if not isinstance(err, discord.Forbidden):
+        return ""
+    url = str(getattr(err.response, "url", "") or "")
+    method = getattr(err.response, "method", "") or ""
+    path = url.split("/api/v10", 1)[-1] if "/api/" in url else url
+    names = []
+    for cid in re.findall(r"/channels/(\d+)", path):
+        ch = bot.get_channel(int(cid))
+        kind = "thread" if isinstance(ch, discord.Thread) else "channel"
+        names.append(f"{kind} **{ch.name}** (<#{cid}>)" if ch else f"channel id `{cid}` (the bot cannot see it)")
+    where = ", ".join(names) or "the server"
+    return (f"\nThe bot was denied access to {where}.\nRequest: `{method} {path}`\n"
+            "Run `/check` to see which permissions are missing.")
+
+
 async def report_error(interaction: discord.Interaction, error: Exception):
     log.error("Interaction error", exc_info=error)
-    msg = f"Error: `{type(error).__name__}: {error}`"[:1900]
+    msg = (f"Error: `{type(error).__name__}: {error}`" + describe_forbidden(error))[:1900]
     try:
         if interaction.response.is_done():
             await interaction.followup.send(msg, ephemeral=True)
@@ -471,6 +489,57 @@ async def panel_cmd(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     await bot.post_panel()
     await interaction.followup.send("Panel posted.", ephemeral=True)
+
+
+NEEDED = {
+    "view_channel": "View Channel",
+    "read_message_history": "Read Message History",
+    "send_messages": "Send Messages",
+    "send_messages_in_threads": "Send Messages in Threads/Posts",
+    "create_public_threads": "Create Posts",
+    "manage_threads": "Manage Threads/Posts",
+    "manage_messages": "Manage Messages",
+    "attach_files": "Attach Files",
+    "embed_links": "Embed Links",
+}
+NEEDED_BY_KIND = {
+    "admin": ("view_channel", "read_message_history", "send_messages", "manage_messages", "attach_files",
+              "embed_links"),
+    "archive": ("view_channel", "read_message_history", "send_messages", "manage_messages", "attach_files",
+                "embed_links"),
+    "forum": tuple(NEEDED),
+}
+
+
+@bot.tree.command(name="check", description="Show which permissions the bot is missing", guild=GUILD)
+async def check_cmd(interaction: discord.Interaction):
+    if not await staff_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    guild, me = interaction.guild, interaction.guild.me
+    targets = []
+    for kind, cid in (("admin", ADMIN_CHANNEL_ID), ("archive", ARCHIVE_CHANNEL_ID)):
+        ch = guild.get_channel(cid)
+        targets.append((kind, ch, cid))
+    for f in guild.forums:
+        targets.append(("forum", f, f.id))
+    lines, ok = [], 0
+    for kind, ch, cid in targets:
+        if ch is None:
+            lines.append(f"❌ {kind} channel `{cid}`: the bot cannot see it at all (wrong id in .env, or no "
+                         "View Channel)")
+            continue
+        perms = ch.permissions_for(me)
+        missing = [NEEDED[p] for p in NEEDED_BY_KIND[kind] if not getattr(perms, p)]
+        if missing:
+            lines.append(f"❌ {kind} {ch.mention}: missing " + ", ".join(missing))
+        else:
+            ok += 1
+    if not guild.forums:
+        lines.append("⚠️ The bot cannot see any forum channels.")
+    head = f"Checked {len(targets)} channels as **{me.display_name}**: {ok} OK."
+    await interaction.followup.send((head + "\n" + "\n".join(lines) if lines else head + " Nothing missing.")
+                                    [:1900], ephemeral=True)
 
 
 @bot.tree.command(name="info", description="Post the usage guide above the admin panel", guild=GUILD)
@@ -891,16 +960,21 @@ class LinkForumPicker(StaffView):
         forum = await bot.channel(select.values[0].id)
         linked = {d["thread_id"] for d in bot.db.destinations()}
         threads = {t.id: t for t in await interaction.guild.active_threads() if t.parent_id == forum.id}
-        async for t in forum.archived_threads(limit=50):
-            threads.setdefault(t.id, t)
+        archived_note = ""
+        try:
+            async for t in forum.archived_threads(limit=50):
+                threads.setdefault(t.id, t)
+        except discord.Forbidden:
+            archived_note = ("\n-# Archived posts are not listed: the bot lacks Read Message History in "
+                             f"{forum.mention}.")
         free = sorted((t for t in threads.values() if t.id not in linked), key=lambda t: -t.id)
         if not free:
             await interaction.edit_original_response(
-                content="No unlinked threads found in that forum.", view=None)
+                content="No unlinked threads found in that forum." + archived_note, view=None)
             return
         note = "\n(showing the 25 newest)" if len(free) > 25 else ""
         await interaction.edit_original_response(
-            content="Pick the thread to link:" + note, view=ThreadPicker(free[:25]))
+            content="Pick the thread to link:" + note + archived_note, view=ThreadPicker(free[:25]))
 
 
 class ThreadPicker(StaffView):
