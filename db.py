@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS runs(
   post_channel_id INTEGER, post_message_id INTEGER,
   needs_publish INTEGER NOT NULL DEFAULT 1,
   kind TEXT NOT NULL DEFAULT 'run',
-  author TEXT NOT NULL DEFAULT '');
+  author TEXT NOT NULL DEFAULT '',
+  season TEXT NOT NULL DEFAULT '');
 CREATE UNIQUE INDEX IF NOT EXISTS ux_run_pos ON runs(destination_id, position);
 CREATE TABLE IF NOT EXISTS pending_delete(
   channel_id INTEGER NOT NULL, message_id INTEGER NOT NULL);
@@ -43,7 +44,8 @@ class DB:
                 self.c.execute(f"ALTER TABLE destinations ADD COLUMN {col} {ddl}")
         run_cols = {r["name"] for r in self.c.execute("PRAGMA table_info(runs)")}
         # kind: 'run' (video), 'note' (text / text + image) or 'post' (taken over from another person)
-        for col, ddl in (("kind", "TEXT NOT NULL DEFAULT 'run'"), ("author", "TEXT NOT NULL DEFAULT ''")):
+        for col, ddl in (("kind", "TEXT NOT NULL DEFAULT 'run'"), ("author", "TEXT NOT NULL DEFAULT ''"),
+                         ("season", "TEXT NOT NULL DEFAULT ''")):
             if col not in run_cols:
                 self.c.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
         self.c.commit()
@@ -148,16 +150,16 @@ class DB:
         mx = self._one("SELECT COALESCE(MAX(position),0) m FROM runs WHERE destination_id=?", dest_id)["m"]
         return self._do(
             "INSERT INTO runs(destination_id, position, damage, team, tier, version, notes, "
-            "archive_channel_id, archive_message_id, kind, author) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "archive_channel_id, archive_message_id, kind, author, season) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             dest_id, max(n, mx) + 1, d["damage"], d.get("team", ""), d["tier"], d["version"], d["notes"],
-            arch_ch, arch_msg, d.get("kind", "run"), d.get("author", "")).lastrowid
+            arch_ch, arch_msg, d.get("kind", "run"), d.get("author", ""), d.get("season", "")).lastrowid
 
     def update_notes(self, run_id, text):
         self._do("UPDATE runs SET notes=? WHERE id=?", text, run_id)
 
     def update_run(self, run_id, d):
-        self._do("UPDATE runs SET damage=?, tier=?, version=?, notes=? WHERE id=?",
-                 d["damage"], d["tier"], d["version"], d["notes"], run_id)
+        self._do("UPDATE runs SET damage=?, tier=?, version=?, notes=?, season=? WHERE id=?",
+                 d["damage"], d["tier"], d["version"], d["notes"], d.get("season", ""), run_id)
 
     def set_order(self, dest_id, ids):
         """Renumeroi 1..n kahdessa vaiheessa (negatiivinen välivaihe, ei yksilöllisyysristiriitoja)."""

@@ -1,8 +1,11 @@
 """Meta Runs bot: hierarchical (destination -> ordered runs, notes and taken-over posts) in Discord."""
 import asyncio
+import datetime as dt
 import io
 import logging
 import os
+import re
+from zoneinfo import ZoneInfo
 from functools import partial
 
 import discord
@@ -33,16 +36,49 @@ ACCENT = discord.Colour.from_rgb(124, 92, 255)
 INFO_IMAGE = os.path.join(BASE_DIR, "assets", "info.png")
 DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "meta.db")
 
+# Season: SEASON_START on SEASON_START_DATE, +1 every SEASON_DAYS days after that (dates in SEASON_TZ).
+SEASON_START = int(os.getenv("SEASON_START", "115"))
+SEASON_START_DATE = dt.date.fromisoformat(os.getenv("SEASON_START_DATE", "2026-12-01"))
+SEASON_DAYS = int(os.getenv("SEASON_DAYS", "14"))
+SEASON_TZ = ZoneInfo(os.getenv("SEASON_TZ", "Europe/Helsinki"))
+SEASON_RE = re.compile(r"^S?(\d{1,3})$", re.I)
+TIER_RE = re.compile(r"^([A-Za-z])\s*(\d+)$")
+
+
+def current_season(today: dt.date | None = None) -> str:
+    today = today or dt.datetime.now(SEASON_TZ).date()
+    n = SEASON_START + max(0, (today - SEASON_START_DATE).days // SEASON_DAYS)
+    return f"S{n:03d}"
+
+
+def normalize_season(text: str) -> str | None:
+    """'S115', 's115' or '115' -> 'S115'. None if it is not a season."""
+    m = SEASON_RE.match(text.strip())
+    return f"S{int(m.group(1)):03d}" if m else None
+
+
+def normalize_tier(text: str) -> str | None:
+    """'M3', 'm3' or 'M 3' -> 'M3' (one letter + a number). None if the format is wrong."""
+    m = TIER_RE.match(text.strip())
+    return f"{m.group(1).upper()}{m.group(2)}" if m else None
+
 
 # ---------------------------------------------------------------- helpers
 def format_run(r: dict) -> str:
-    """Run: Tier \\n Version - Damage \\n Notes (notes exactly as typed). Note / taken-over post: its text."""
+    """Run:
+        -# Tier - Damage - Season     (small text)
+        **Variant**                   (bold, only if given)
+        <empty line>
+        Notes                         (exactly as typed, only if given)
+    Note / taken-over post: its text."""
     if r.get("kind") in ("note", "post"):
         return r["notes"] or ""
-    head = f"{r['version']} - {r['damage']}" if r["version"] else r["damage"]
-    parts = [r["tier"], head]
+    head = " - ".join(x for x in (r["tier"], r["damage"], r.get("season")) if x)
+    parts = [f"-# {head}"]
+    if r["version"]:
+        parts.append(f"**{r['version']}**")
     if r["notes"]:
-        parts.append(r["notes"])
+        parts += ["", r["notes"]]
     return "\n".join(parts)
 
 
@@ -62,7 +98,7 @@ def item_label(r: dict) -> str:
 
 
 def link_label(r: dict) -> str:
-    """Shown after the ordinal in the confirmation: 'version - damage' (version only if it exists)."""
+    """Shown after the ordinal in the confirmation: 'variant - damage' (variant only if it exists)."""
     if r.get("kind") == "note":
         return "📝 " + (_first_line(r["notes"], 40) or "media")
     if r.get("kind") == "post":
@@ -71,16 +107,35 @@ def link_label(r: dict) -> str:
 
 
 def parse_run_text(text: str | None) -> dict:
-    """Best-effort reverse of format_run, used when importing posts that already exist in a thread."""
+    """Best-effort reverse of format_run, used when importing posts that already exist in a thread.
+    Understands the current format (-# Tier - Damage - Season / **Variant** / notes) and the old one
+    (Tier / Version - Damage / notes)."""
     lines = (text or "").split("\n")
-    tier = lines[0].strip() if lines else ""
-    second = lines[1].strip() if len(lines) > 1 else ""
-    if " - " in second:
-        version, damage = (x.strip() for x in second.split(" - ", 1))
+    first = lines[0].strip() if lines else ""
+    if first.startswith("-#"):
+        head = [x.strip() for x in first[2:].split(" - ")]
+        season = normalize_season(head[-1]) if len(head) >= 3 else None
+        if season:
+            head = head[:-1]
+        tier = head[0] if head else ""
+        damage = " - ".join(head[1:])
+        rest = lines[1:]
+        version = None
+        if rest and rest[0].strip().startswith("**") and rest[0].strip().endswith("**") and len(rest[0].strip()) > 4:
+            version, rest = rest[0].strip()[2:-2].strip(), rest[1:]
+        while rest and not rest[0].strip():
+            rest = rest[1:]
+        notes = "\n".join(rest)
     else:
-        version, damage = None, second
-    notes = "\n".join(lines[2:]) if len(lines) > 2 else ""
-    return {"tier": tier or "-", "damage": damage or "-", "version": version or None,
+        tier = first
+        second = lines[1].strip() if len(lines) > 1 else ""
+        if " - " in second:
+            version, damage = (x.strip() for x in second.split(" - ", 1))
+        else:
+            version, damage = None, second
+        notes = "\n".join(lines[2:]) if len(lines) > 2 else ""
+        season = None
+    return {"tier": tier or "-", "damage": damage or "-", "version": version or None, "season": season or "",
             "notes": notes if notes.strip() else None}
 
 
@@ -545,12 +600,13 @@ INFO_SECTIONS = [
     "• **Unlink a thread** – only stops routing; nothing is deleted.",
 
     "## Runs\n"
-    "**Add run** → pick the destination → Tier, Damage, Version, Notes → upload the video in this channel "
+    "**Add run** → pick the destination → Damage, Tier, Season, Variant, Notes → upload the video in this channel "
     "within 5 minutes. Write a number as the upload's text to insert the run at that position (empty = "
     "last).\n"
     "Every run is posted as:\n"
-    "```\nTier\nVersion - Damage\nNotes\n```"
-    "Version and notes are optional. Notes keep your line breaks exactly as typed.",
+    "```\n-# Tier - Damage - Season\n**Variant**\n\nNotes\n```"
+    "Tier is a letter and a number (e.g. `M3`). Season (`SXXX`) is filled in automatically and goes up by "
+    "one every 14 days. Variant and notes are optional. Notes keep your line breaks exactly as typed.",
 
     "## Notes\n"
     "**Add note/pic** adds text, images, videos or any mix of them (up to 10 files, text optional). Notes "
@@ -571,7 +627,7 @@ INFO_SECTIONS = [
     "Re-posting creates new messages, so their links change.",
 
     "## After publishing\n"
-    "You get a private message listing the new post links in order, as `# version - damage link`, "
+    "You get a private message listing the new post links in order, as `# variant - damage link`, "
     "followed by the reminder to update the meta runs on the website.",
 
     "## Good to know\n"
@@ -619,7 +675,8 @@ class PanelLayout(discord.ui.LayoutView):
             return f"{runs} runs" + (f" · {notes} notes" if notes else "") + (f" · {posts} posts" if posts else "")
 
         totals = [sum(c[i] for c in counts.values()) for i in range(3)]
-        kids = [discord.ui.TextDisplay(f"# Meta Runs\n-# {len(dests)} destinations · {describe(*totals)}"),
+        kids = [discord.ui.TextDisplay(f"# Meta Runs\n-# Season {current_season()} · {len(dests)} destinations"
+                                       f" · {describe(*totals)}"),
                 discord.ui.Separator()]
         if dests:
             for d in dests[:PANEL_DESTS]:
@@ -863,7 +920,7 @@ class ThreadPicker(StaffView):
             content=f"**{thread.name}**\n{thread.jump_url}\n\n"
                     "**Link and import posts** copies the thread's existing posts into the bot's archive, so "
                     "you can reorder them and the bot can recreate them. Video posts become runs (text split "
-                    "by line: tier / version - damage / notes; check them afterwards in *Manage*); every "
+                    "from the run format; check them afterwards in *Manage*); every "
                     "other post is kept as it is.\n"
                     "**Link only** keeps the existing posts untouched; new items are added after them. "
                     "You can take the old posts in later with *Sync posts*.",
@@ -1202,7 +1259,7 @@ async def copy_items(interaction, src_id, dst_id, only_ids=None):
             files = await stage_files(st, old.attachments)
             arch = await archive.send(content=old.content or None, files=files, embeds=embeds,
                                       allowed_mentions=NOMENTION)
-        data = {k: r[k] for k in ("kind", "damage", "tier", "version", "notes", "author")}
+        data = {k: r[k] for k in ("kind", "damage", "tier", "version", "season", "notes", "author")}
         await insert_item(dst_id, data, arch, None)
         done += 1
         if done % 3 == 0:
@@ -1240,20 +1297,35 @@ class RunModal(discord.ui.Modal, title="Run details"):
         g = lambda k: (run.get(k) or "") if run else ""
         TI = discord.ui.TextInput
         self.damage = TI(label="Damage", default=g("damage"), max_length=50)
-        self.tier = TI(label="Tier", default=g("tier"), max_length=50)
-        self.version = TI(label="Version (optional)", default=g("version"), required=False, max_length=50)
+        self.tier = TI(label="Tier (letter + number, e.g. M3)", default=g("tier"), max_length=10)
+        self.season = TI(label="Season (SXXX, e.g. S115)", default=g("season") or current_season(),
+                         max_length=4)
+        self.version = TI(label="Variant (optional)", default=g("version"), required=False, max_length=50)
         self.notes = TI(label="Notes (optional)", default=g("notes"), required=False,
                         style=discord.TextStyle.paragraph, max_length=1500)
-        for i in (self.damage, self.tier, self.version, self.notes):
+        for i in (self.damage, self.tier, self.season, self.version, self.notes):
             self.add_item(i)
 
     async def on_error(self, interaction, error):
         await report_error(interaction, error)
 
     async def on_submit(self, interaction: discord.Interaction):
+        tier, season = normalize_tier(self.tier.value), normalize_season(self.season.value)
+        problems = []
+        if not tier:
+            problems.append(f"Tier `{self.tier.value}` must be one letter and a number, e.g. `M3`.")
+        if not season:
+            problems.append(f"Season `{self.season.value}` must look like `S115`.")
+        if problems:
+            await interaction.response.send_message(
+                "\n".join(problems) + "\nNothing was saved. Open the form again; your values were:\n"
+                f"```\nDamage: {self.damage.value}\nVariant: {self.version.value}\n"
+                f"Notes:\n{self.notes.value}\n```"[:1900], ephemeral=True)
+            return
         await self._cb(interaction, {
             "damage": self.damage.value.strip(),
-            "tier": self.tier.value.strip(),
+            "tier": tier,
+            "season": season,
             "version": self.version.value.strip() or None,
             "notes": self.notes.value if self.notes.value.strip() else None,  # line breaks preserved
         })
