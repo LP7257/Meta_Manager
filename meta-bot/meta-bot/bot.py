@@ -1,0 +1,1820 @@
+"""Meta Runs bot: hierarchical (destination -> ordered runs, notes and taken-over posts) in Discord."""
+import asyncio
+import io
+import logging
+import os
+from functools import partial
+
+import discord
+from discord.ext import commands
+from dotenv import load_dotenv
+
+from db import DB
+import media
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+log = logging.getLogger("metabot")
+logging.basicConfig(level=logging.INFO)
+
+TOKEN = os.environ["DISCORD_TOKEN"]
+GUILD = discord.Object(int(os.environ["GUILD_ID"]))
+ADMIN_CHANNEL_ID = int(os.environ["ADMIN_CHANNEL_ID"])
+ARCHIVE_CHANNEL_ID = int(os.environ["ARCHIVE_CHANNEL_ID"])
+
+META_NOTICE = "Update meta runs in https://eyeofterror.win/meta-runs"
+NOMENTION = discord.AllowedMentions.none()
+VIDEO_EXT = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+USER_MESSAGE_TYPES = (discord.MessageType.default, discord.MessageType.reply)
+PANEL_DESTS = 5  # destinations listed with thumbnails on the panel
+CLEAR_PASSWORD = os.getenv("CLEAR_PASSWORD", "admin")
+ACCENT = discord.Colour.from_rgb(124, 92, 255)
+INFO_IMAGE = os.path.join(BASE_DIR, "assets", "info.png")
+DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "meta.db")
+
+
+# ---------------------------------------------------------------- helpers
+def format_run(r: dict) -> str:
+    """Run: Tier \\n Version - Damage \\n Notes (notes exactly as typed). Note / taken-over post: its text."""
+    if r.get("kind") in ("note", "post"):
+        return r["notes"] or ""
+    head = f"{r['version']} - {r['damage']}" if r["version"] else r["damage"]
+    parts = [r["tier"], head]
+    if r["notes"]:
+        parts.append(r["notes"])
+    return "\n".join(parts)
+
+
+def _first_line(text: str | None, limit: int) -> str:
+    line = next((x.strip() for x in (text or "").split("\n") if x.strip()), "")
+    return (line[:limit - 1] + "…") if len(line) > limit else line
+
+
+def item_label(r: dict) -> str:
+    """Short label for lists and menus."""
+    if r.get("kind") == "note":
+        return "📝 " + (_first_line(r["notes"], 60) or "(media)")
+    if r.get("kind") == "post":
+        who = f"{r['author']}: " if r.get("author") else ""
+        return "📎 " + who + (_first_line(r["notes"], 50) or "attachment")
+    return f"{r['tier']} | {r['damage']}"
+
+
+def link_label(r: dict) -> str:
+    """Shown after the ordinal in the confirmation: 'version - damage' (version only if it exists)."""
+    if r.get("kind") == "note":
+        return "📝 " + (_first_line(r["notes"], 40) or "media")
+    if r.get("kind") == "post":
+        return "📎 " + (_first_line(r["notes"], 40) or "post")
+    return f"{r['version']} - {r['damage']}" if r["version"] else r["damage"]
+
+
+def parse_run_text(text: str | None) -> dict:
+    """Best-effort reverse of format_run, used when importing posts that already exist in a thread."""
+    lines = (text or "").split("\n")
+    tier = lines[0].strip() if lines else ""
+    second = lines[1].strip() if len(lines) > 1 else ""
+    if " - " in second:
+        version, damage = (x.strip() for x in second.split(" - ", 1))
+    else:
+        version, damage = None, second
+    notes = "\n".join(lines[2:]) if len(lines) > 2 else ""
+    return {"tier": tier or "-", "damage": damage or "-", "version": version or None,
+            "notes": notes if notes.strip() else None}
+
+
+def is_video(a: discord.Attachment) -> bool:
+    return (a.content_type or "").startswith("video/") or a.filename.lower().endswith(VIDEO_EXT)
+
+
+def is_image(a: discord.Attachment) -> bool:
+    return (a.content_type or "").startswith("image/") or a.filename.lower().endswith(IMAGE_EXT)
+
+
+def is_media(a: discord.Attachment) -> bool:
+    return is_image(a) or is_video(a)
+
+
+async def staff_only(interaction: discord.Interaction) -> bool:
+    # Access is controlled by channel permissions; the bot only works in the admin channel.
+    if interaction.channel_id != ADMIN_CHANNEL_ID:
+        await interaction.response.send_message("This can only be used in the admin channel.", ephemeral=True)
+        return False
+    return True
+
+
+async def report_error(interaction: discord.Interaction, error: Exception):
+    log.error("Interaction error", exc_info=error)
+    msg = f"Error: `{type(error).__name__}: {error}`"[:1900]
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+async def send_confirmation(interaction: discord.Interaction, items: list):
+    """Ephemeral message: '<n>. <version - damage> <link>' for each just-sent post, in order, then the notice.
+    items = [(item_dict, message), ...]"""
+    lines = [f"{i}. {link_label(r)} {m.jump_url}" for i, (r, m) in enumerate(items, 1)] or ["(no new messages)"]
+    lines += ["", META_NOTICE]
+    buf = ""
+    for line in lines:
+        if len(buf) + len(line) + 1 > 1900:
+            await interaction.followup.send(buf, ephemeral=True)
+            buf = ""
+        buf += line + "\n"
+    if buf.strip():
+        await interaction.followup.send(buf, ephemeral=True)
+
+
+async def ask_upload(interaction: discord.Interaction, accept, timeout=300):
+    """Wait for the user to post a matching attachment in this channel. Returns (message, attachment) or None."""
+    def check(m):
+        return (m.author.id == interaction.user.id and m.channel.id == interaction.channel_id
+                and m.attachments)
+    try:
+        msg = await bot.wait_for("message", check=check, timeout=timeout)
+    except asyncio.TimeoutError:
+        await interaction.followup.send("Timed out. Nothing was changed.", ephemeral=True)
+        return None
+    att = next((a for a in msg.attachments if accept(a)), None)
+    if not att:
+        await interaction.followup.send("That message had no supported file. Start again.", ephemeral=True)
+        return None
+    return msg, att
+
+
+async def safe_delete(msg: discord.Message):
+    try:
+        await msg.delete()
+    except discord.HTTPException:
+        pass
+
+
+async def stage_files(stage: media.Stage, attachments, progress=None) -> list[discord.File]:
+    """Attachments -> upload-ready files on disk; videos over the size limit are compressed first."""
+    if any(is_video(a) and a.size > media.LIMIT for a in attachments) and not media.ffmpeg_available():
+        raise RuntimeError("the bot cannot find ffmpeg/ffprobe (looked in PATH and the usual install folders). "
+                           "Install ffmpeg (Linux: sudo apt install ffmpeg) and restart the bot, or set "
+                           "FFMPEG_DIR in .env to the folder that contains ffmpeg")
+    return await stage.files(attachments, is_video, progress)
+
+
+async def archive_image(att: discord.Attachment, label: str) -> tuple[int, int]:
+    """Keeps an image in the archive channel (the bot's memory). Returns (channel_id, message_id)."""
+    archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+    a = await archive.send(content=label, file=await att.to_file(), allowed_mentions=NOMENTION)
+    return a.channel.id, a.id
+
+
+# ---------------------------------------------------------------- bot
+class MetaBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True  # needed to receive uploads, to import posts and to take over posts
+        super().__init__(command_prefix="!", intents=intents)
+        self.db = DB(DB_PATH)
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._img_cache: dict[tuple[int, int], tuple[str, bytes]] = {}
+        self._resumed = False
+
+    def lock(self, dest_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(dest_id, asyncio.Lock())
+
+    async def setup_hook(self):
+        self.add_view(PanelLayout())  # keeps the panel buttons alive after restarts
+        await self.tree.sync(guild=GUILD)
+
+    async def on_ready(self):
+        log.info("Logged in: %s | Meta bot v8 | admin=%s archive=%s", self.user, ADMIN_CHANNEL_ID,
+                 ARCHIVE_CHANNEL_ID)
+        if not os.path.exists(INFO_IMAGE):
+            log.warning("assets/info.png not found: the /info message will have no image")
+        log.info("Videos over %.1f MB are compressed (97%% of MAX_UPLOAD_MB)", media.LIMIT / 1e6)
+        media.clean_leftovers()
+        if not media.ffmpeg_available():
+            log.warning("ffmpeg/ffprobe not found: videos over %d MB cannot be compressed", media.LIMIT // 10**6)
+        else:
+            log.info("ffmpeg: %s", media.ffmpeg_path())
+        if self._resumed:
+            return
+        self._resumed = True
+        for d in self.db.destinations():  # resume interrupted publishes
+            try:
+                await self.publish_pending(d["id"])
+            except Exception:
+                log.exception("Could not resume publishing (destination %s)", d["id"])
+        await self.refresh_panel()
+
+    async def on_message(self, message: discord.Message):
+        """Posts that other people add to a managed thread (a forward, a screenshot, a comment) are taken
+        over automatically, so they can be moved, reordered and deleted like every other item."""
+        ch = message.channel
+        if not isinstance(ch, discord.Thread) or (self.user and message.author.id == self.user.id):
+            return
+        if message.id == ch.id or message.type not in USER_MESSAGE_TYPES:  # starter post / system messages
+            return
+        dest = self.db.destination_by_thread(ch.id)
+        if not dest or not dest["auto_capture"]:
+            return
+        busy = self.lock(dest["id"]).locked()  # posted while the bot is re-posting: it must go after those
+        try:
+            item = await adopt_message(dest["id"], message, pending=busy)
+            if item and busy:
+                await self.publish_pending(dest["id"])
+        except Exception:
+            log.exception("Could not take over post %s", message.id)
+            return
+        if item:
+            await self.refresh_panel()
+
+    async def channel(self, channel_id: int):
+        return self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+
+    # ---- images kept in the archive channel
+    async def fetch_image(self, channel_id: int, message_id: int):
+        key = (channel_id, message_id)
+        if key in self._img_cache:
+            return self._img_cache[key]
+        try:
+            ch = await self.channel(channel_id)
+            msg = await ch.fetch_message(message_id)
+            if not msg.attachments:
+                return None
+            att = msg.attachments[0]
+            self._img_cache[key] = (att.filename, await att.read())
+        except (discord.NotFound, discord.Forbidden):
+            return None
+        return self._img_cache[key]
+
+    @staticmethod
+    def make_file(prefix: str, fetched) -> discord.File:
+        name, data = fetched
+        ext = os.path.splitext(name)[1].lower() or ".png"
+        return discord.File(io.BytesIO(data), filename=f"{prefix}{ext}")
+
+    async def image_file(self, dest: dict):
+        if not dest["image_message_id"]:
+            return None
+        got = await self.fetch_image(dest["image_channel_id"], dest["image_message_id"])
+        return self.make_file("image", got) if got else None
+
+    # ---- the panel and the info message (both live in the admin channel, info above panel)
+    async def render_panel(self):
+        """Builds the panel layout plus the thumbnail files it references."""
+        dests = self.db.destinations()
+        files, thumbs = [], {}
+        for d in dests[:PANEL_DESTS]:
+            if d["image_message_id"]:
+                got = await self.fetch_image(d["image_channel_id"], d["image_message_id"])
+                if got:
+                    thumbs[d["id"]] = self.make_file(f"dest{d['id']}", got)
+                    files.append(thumbs[d["id"]])
+        counts = {d["id"]: (self.db.count_runs(d["id"]), self.db.count_notes(d["id"]),
+                            self.db.count_posts(d["id"])) for d in dests}
+        return PanelLayout(dests, counts, thumbs), files
+
+    async def refresh_panel(self):
+        cid, mid = self.db.get_setting("panel_channel_id"), self.db.get_setting("panel_message_id")
+        if not (cid and mid):
+            return
+        try:
+            ch = await self.channel(int(cid))
+            view, files = await self.render_panel()
+            await ch.get_partial_message(int(mid)).edit(view=view, attachments=files)
+        except discord.NotFound:
+            self.db.del_setting("panel_message_id")
+        except discord.HTTPException:
+            log.exception("Could not refresh the panel")
+
+    async def _replace_message(self, key: str, view, files):
+        """Posts a new layout message in the admin channel, remembers it, deletes the previous one."""
+        ch = await self.channel(ADMIN_CHANNEL_ID)
+        old = (self.db.get_setting(f"{key}_channel_id"), self.db.get_setting(f"{key}_message_id"))
+        msg = await ch.send(view=view, files=files)
+        self.db.set_setting(f"{key}_channel_id", msg.channel.id)
+        self.db.set_setting(f"{key}_message_id", msg.id)
+        if all(old):
+            try:
+                await self.delete_msg(int(old[0]), int(old[1]))
+            except discord.HTTPException:
+                pass
+        return msg
+
+    async def post_panel(self):
+        view, files = await self.render_panel()
+        return await self._replace_message("panel", view, files)
+
+    async def post_info(self):
+        files = [discord.File(INFO_IMAGE, filename="info.png")] if os.path.exists(INFO_IMAGE) else []
+        return await self._replace_message("info", InfoLayout(files[0] if files else None), files)
+
+    # ---- threads and publishing
+    async def ensure_thread(self, dest_id: int) -> discord.Thread:
+        dest = self.db.destination(dest_id)
+        if dest["thread_id"]:
+            try:
+                th = await self.channel(dest["thread_id"])
+                if th.archived:
+                    await th.edit(archived=False)
+                return th
+            except discord.NotFound:
+                self.db.reset_thread(dest_id)  # thread was deleted: everything gets republished
+        forum = await self.channel(dest["forum_channel_id"])
+        wanted = {int(x) for x in dest["tag_ids"].split(",") if x}
+        tags = [t for t in forum.available_tags if t.id in wanted]
+        if not tags and getattr(forum.flags, "require_tag", False) and forum.available_tags:
+            tags = [forum.available_tags[0]]
+        kw = {"applied_tags": tags} if tags else {}
+        file = await self.image_file(dest)
+        if file:  # starter post = the image instead of text
+            res = await forum.create_thread(name=dest["name"][:100], file=file,
+                                            allowed_mentions=NOMENTION, **kw)
+        else:
+            res = await forum.create_thread(name=dest["name"][:100], content=f"**{dest['name']}**",
+                                            allowed_mentions=NOMENTION, **kw)
+        self.db.set_thread(dest_id, res.thread.id)
+        return res.thread
+
+    async def archive_payload(self, run: dict, stage: media.Stage):
+        """Files (streamed to the stage's temp dir, not into memory) and, for taken-over posts, rich embeds
+        stored in the archive message of an item."""
+        ch = await self.channel(run["archive_channel_id"])
+        msg = await ch.fetch_message(run["archive_message_id"])
+        files = await stage.files(msg.attachments)
+        embeds = [e for e in msg.embeds if e.type == "rich"] if run.get("kind") == "post" else []
+        return files, embeds
+
+    async def archive_has_files(self, run: dict) -> bool:
+        ch = await self.channel(run["archive_channel_id"])
+        return bool((await ch.fetch_message(run["archive_message_id"])).attachments)
+
+    async def edit_text(self, channel_id, message_id, text):
+        ch = await self.channel(channel_id)
+        return await ch.get_partial_message(message_id).edit(content=text)
+
+    async def edit_message(self, channel_id, message_id, text, files):
+        """Edits text and replaces the attachments (empty list = remove them)."""
+        ch = await self.channel(channel_id)
+        return await ch.get_partial_message(message_id).edit(content=text, attachments=files)
+
+    async def delete_msg(self, channel_id, message_id):
+        try:
+            ch = await self.channel(channel_id)
+            if isinstance(ch, discord.Thread) and ch.archived:
+                await ch.edit(archived=False)
+            await ch.get_partial_message(message_id).delete()
+        except discord.NotFound:
+            pass
+
+    async def flush_deletes(self):
+        for ch, mid in self.db.pending_deletes():
+            try:
+                await self.delete_msg(ch, mid)
+            except discord.HTTPException:
+                log.exception("Could not delete old message (the bot needs Manage Messages for posts "
+                              "made by other people)")
+                continue
+            self.db.clear_delete(ch, mid)
+
+    async def publish_pending(self, dest_id: int) -> list[tuple[dict, discord.Message]]:
+        """Re-sends all items flagged needs_publish in order, from the archive.
+        New message IDs are saved before old messages are deleted; an interrupted job resumes later.
+        Returns [(item, message), ...] in the order they were posted."""
+        sent = []
+        async with self.lock(dest_id):
+            if self.db.pending_runs(dest_id):
+                thread = await self.ensure_thread(dest_id)
+                for run in self.db.pending_runs(dest_id):
+                    async with media.Stage() as st:  # temp files live only while this item is being sent
+                        files, embeds = await self.archive_payload(run, st)
+                        kw = {"embeds": embeds} if embeds else {}
+                        msg = await thread.send(content=format_run(run) or None, files=files,
+                                                allowed_mentions=NOMENTION, **kw)
+                    self.db.set_posted(run["id"], thread.id, msg.id)
+                    sent.append((run, msg))
+            await self.flush_deletes()
+        return sent
+
+
+bot = MetaBot()
+
+
+@bot.tree.error
+async def on_tree_error(interaction, error):
+    await report_error(interaction, error)
+
+
+@bot.tree.command(name="panel", description="Post the admin panel in the admin channel", guild=GUILD)
+async def panel_cmd(interaction: discord.Interaction):
+    if not await staff_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    await bot.post_panel()
+    await interaction.followup.send("Panel posted.", ephemeral=True)
+
+
+@bot.tree.command(name="info", description="Post the usage guide above the admin panel", guild=GUILD)
+async def info_cmd(interaction: discord.Interaction):
+    if not await staff_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    await bot.post_info()
+    await bot.post_panel()  # re-posted so it always sits below the info message
+    await interaction.followup.send("Info posted. The panel was moved below it.", ephemeral=True)
+
+
+async def run_publish(interaction: discord.Interaction, dest_id: int):
+    try:
+        sent = await bot.publish_pending(dest_id)
+    except Exception as e:
+        log.exception("Publish failed")
+        await interaction.followup.send(
+            f"Publishing was interrupted: {e}\nProgress is saved and will resume automatically on the "
+            "next change or restart.", ephemeral=True)
+        return
+    await send_confirmation(interaction, sent)
+    await bot.refresh_panel()
+
+
+# ---------------------------------------------------------------- taking over posts made by other people
+def message_payload(message: discord.Message):
+    """Text, attachments and rich embeds of a message. For a forwarded message the content lives in its
+    snapshot, so that is included too."""
+    text = message.content or ""
+    attachments = list(message.attachments)
+    embeds = [e for e in message.embeds if e.type == "rich"]
+    for snap in getattr(message, "message_snapshots", None) or []:
+        if snap.content:
+            text = f"{text}\n{snap.content}" if text else snap.content
+        attachments += list(snap.attachments)
+        embeds += [e for e in snap.embeds if e.type == "rich"]
+    return text, attachments[:10], embeds[:10]
+
+
+async def adopt_message(dest_id: int, message: discord.Message, *, index: int | None = None,
+                        pending: bool = False) -> dict | None:
+    """Takes over a post someone else made in the destination's thread.
+
+    A copy (text, files, rich embeds) goes to the archive channel, the item is registered with the original
+    message as its published post, and from then on it is moved, reordered and deleted like any other item.
+    index = place in the order (None = last). pending = flag it (and everything after it) for re-posting.
+    Returns the item, or None when there was nothing to take (empty message, or already known)."""
+    text, attachments, embeds = message_payload(message)
+    if not (text.strip() or attachments or embeds):
+        return None
+    if len(text) > 2000:
+        log.warning("Post %s is longer than 2000 characters; the copy is cut", message.id)
+        text = text[:2000]
+    async with bot.lock(dest_id):
+        if bot.db.run_by_post(message.id):
+            return None
+        archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+        async with media.Stage() as st:
+            files = await stage_files(st, attachments)  # videos over the limit are compressed
+            arch = await archive.send(content=text or None, files=files, embeds=embeds,
+                                      allowed_mentions=NOMENTION)
+        others_pending = bool(bot.db.pending_runs(dest_id))
+        item = {"kind": "post", "damage": "", "tier": "", "version": None, "team": "",
+                "notes": text or None, "author": message.author.display_name}
+        rid = bot.db.insert_run(dest_id, item, arch.channel.id, arch.id)
+        if index is not None:
+            ids = bot.db.order(dest_id)
+            ids.remove(rid)
+            ids.insert(min(index, len(ids)), rid)
+            bot.db.set_order(dest_id, ids)
+        bot.db.set_posted(rid, message.channel.id, message.id)
+        if pending or others_pending:  # it must end up after the items that are about to be re-posted
+            ids = bot.db.order(dest_id)
+            bot.db.mark_pending(ids[ids.index(rid):])
+        return bot.db.run(rid)
+
+
+async def sync_thread_posts(dest_id: int, thread: discord.Thread) -> int:
+    """Takes over every message in the thread the bot does not know yet (not written by the bot itself).
+    Each one is placed where it chronologically belongs, so nothing has to be re-posted. Returns the count."""
+    await bot.publish_pending(dest_id)  # published message ids must match the stored order first
+    taken = 0
+    async for m in thread.history(limit=None, oldest_first=True):
+        if m.id == thread.id or m.type not in USER_MESSAGE_TYPES:
+            continue
+        if bot.user and m.author.id == bot.user.id:
+            continue
+        if bot.db.run_by_post(m.id):
+            continue
+        idx = bot.db.count_posted_before(dest_id, m.id)
+        if await adopt_message(dest_id, m, index=idx):
+            taken += 1
+    return taken
+
+
+async def show_sync(interaction, dest_id):
+    await interaction.response.edit_message(content="Scanning the thread…", view=None)
+    d = bot.db.destination(dest_id)
+    if not d["thread_id"]:
+        await interaction.edit_original_response(content="This destination has no thread yet.")
+        return
+    try:
+        thread = await bot.ensure_thread(dest_id)
+        taken = await sync_thread_posts(dest_id, thread)
+    except Exception as e:
+        log.exception("Sync failed")
+        await interaction.edit_original_response(content=f"Sync failed: {e}")
+        return
+    await interaction.edit_original_response(
+        content=(f"Took over {taken} post{'s' if taken != 1 else ''}. "
+                 "They are in the list now: use Manage or Reorder to move or delete them."
+                 if taken else "Nothing new: every post in the thread is already in the list."))
+    await bot.refresh_panel()
+
+
+# ---------------------------------------------------------------- info message (Components V2)
+INFO_SECTIONS = [
+    "## Threads/Destinations\n"
+    "A destination is a forum thread that holds an ordered list of **runs**, **notes** and **posts by "
+    "others**.\n"
+    "• **Create a thread** – pick a forum, name a thread, optionally set tags and an image for the first post.\n"
+    "• **Edit a thread** – rename it, change its tags or image.\n"
+    "• **Copy a thread** – copies the items of one destination to the end of another (all, or picked "
+    "ones). The copies are independent: editing or deleting one never touches the other.\n"
+    "• **Link a thread** – adopt a thread someone made by hand / theory librarian, optionally importing its posts.\n"
+    "• **Unlink a thread** – only stops routing; nothing is deleted.",
+
+    "## Runs\n"
+    "**Add run** → pick the destination → Tier, Damage, Version, Notes → upload the video in this channel "
+    "within 5 minutes. Write a number as the upload's text to insert the run at that position (empty = "
+    "last).\n"
+    "Every run is posted as:\n"
+    "```\nTier\nVersion - Damage\nNotes\n```"
+    "Version and notes are optional. Notes keep your line breaks exactly as typed.",
+
+    "## Notes\n"
+    "**Add note/pic** adds text, images, videos or any mix of them (up to 10 files, text optional). Notes "
+    "live in the same ordered list as runs, so they can be placed, edited, moved and reordered just like "
+    "runs. Big videos are compressed automatically.",
+
+    "## Posts by others\n"
+    "Whatever someone else posts in a destination thread (a forwarded message, a screenshot, a comment) is "
+    "taken into the list automatically, at the end. From then on it can be moved, reordered and deleted "
+    "like any other item, and its text can be edited freely in **Manage**. **Sync posts** takes in posts made while the bot was offline. The automatic part "
+    "can be switched off per destination in **Edit destination → Auto-take posts**.\n"
+    "The bot needs **Manage Messages** in the forum to delete the originals when it re-posts them. Forwards "
+    "are re-posted as normal messages (text and files).",
+
+    "## Order\n"
+    "**Manage** edits, moves or deletes a single item. **Reorder** rearranges the whole list; press "
+    "**Apply** and the bot re-posts everything from the first changed position, then deletes the old posts. "
+    "Re-posting creates new messages, so their links change.",
+
+    "## After publishing\n"
+    "You get a private message listing the new post links in order, as `# version - damage link`, "
+    "followed by the reminder to update the meta runs on the website.",
+
+    "## Good to know\n"
+    "• **Clear all** (password) is for a new season: the bot forgets every thread and the archive and "
+    "database are emptied. Threads and their posts stay in Discord and can be linked again later.\n"
+    "• Rebublish is the fix button if someone for example manually deletes runs/threads, it will return them in order.\n"
+    "• The archive channel is the bot's memory. Never delete messages there.\n"
+    "• Videos over the size limit (`MAX_UPLOAD_MB`) are compressed automatically.\n"
+    "• The bot only works in this channel; channel permissions decide who can use it.",
+]
+
+
+class InfoLayout(discord.ui.LayoutView):
+    """Static usage guide shown above the panel. The banner is a transparent PNG (assets/info.png)."""
+
+    def __init__(self, image: discord.File | None = None):
+        super().__init__(timeout=None)
+        kids = []
+        if image:
+            gallery = discord.ui.MediaGallery()
+            gallery.add_item(media=image, description="Meta Runs")
+            kids.append(gallery)
+        kids.append(discord.ui.TextDisplay("# How Meta Manager works"))
+        for text in INFO_SECTIONS:
+            kids.append(discord.ui.Separator())
+            kids.append(discord.ui.TextDisplay(text))
+        self.add_item(discord.ui.Container(*kids, accent_colour=ACCENT))
+
+
+# ---------------------------------------------------------------- panel layout (Components V2)
+def _btn(label, style, cid, cb, emoji=None):
+    b = discord.ui.Button(label=label, style=style, custom_id=cid, emoji=emoji)
+    b.callback = cb
+    return b
+
+
+class PanelLayout(discord.ui.LayoutView):
+    """Main admin panel: overview of the destinations (with small thumbnails) and all actions."""
+
+    def __init__(self, dests=(), counts=None, thumbs=None):
+        super().__init__(timeout=None)
+        counts, thumbs = counts or {}, thumbs or {}
+
+        def describe(runs, notes, posts):
+            return f"{runs} runs" + (f" · {notes} notes" if notes else "") + (f" · {posts} posts" if posts else "")
+
+        totals = [sum(c[i] for c in counts.values()) for i in range(3)]
+        kids = [discord.ui.TextDisplay(f"# Meta Runs\n-# {len(dests)} destinations · {describe(*totals)}"),
+                discord.ui.Separator()]
+        if dests:
+            for d in dests[:PANEL_DESTS]:
+                link = f"<#{d['thread_id']}>" if d["thread_id"] else "no thread yet"
+                text = (f"### {discord.utils.escape_markdown(d['name'])}\n"
+                        f"{describe(*counts.get(d['id'], (0, 0, 0)))} · {link}")
+                if d["id"] in thumbs:
+                    kids.append(discord.ui.Section(text, accessory=discord.ui.Thumbnail(thumbs[d["id"]])))
+                else:
+                    kids.append(discord.ui.TextDisplay(text))
+            if len(dests) > PANEL_DESTS:
+                kids.append(discord.ui.TextDisplay(f"-# +{len(dests) - PANEL_DESTS} more destinations"))
+        else:
+            kids.append(discord.ui.TextDisplay(
+                "No destinations yet. Use **Create a thread** or **Link a thread**."))
+        kids.append(discord.ui.Separator())
+        S = discord.ButtonStyle
+        kids.append(discord.ui.ActionRow(
+            _btn("Add run", S.success, "meta:add", pn_add, "➕"),
+            _btn("Add note/pic", S.success, "meta:note", pn_note, "📎")))
+        kids.append(discord.ui.ActionRow(
+            _btn("Manage runs", S.primary, "meta:manage", pn_manage, "📖"),
+            _btn("Reorder", S.primary, "meta:reorder", pn_reorder, "↕️"),
+            _btn("Sync posts", S.primary, "meta:sync", pn_sync, "🔄")))
+        kids.append(discord.ui.ActionRow(
+            _btn("Create a thread", S.secondary, "meta:set", pn_set, "📁"),
+            _btn("Edit a thread", S.secondary, "meta:editdest", pn_edit, "✏️"),
+            _btn("Copy a thread", S.secondary, "meta:copy", pn_copy, "📋")))
+        kids.append(discord.ui.ActionRow(
+            _btn("Link a thread", S.secondary, "meta:link", pn_link, "🔗"),
+            _btn("Unlink a thread", S.secondary, "meta:remove", pn_remove, "⛓️‍💥")))
+        kids.append(discord.ui.ActionRow(
+            _btn("Republish", S.danger, "meta:rebuild", pn_rebuild, "📨"),
+            _btn("Clear all", S.danger, "meta:clearall", pn_clear, "🧹")))
+        self.add_item(discord.ui.Container(*kids, accent_colour=ACCENT))
+
+    async def interaction_check(self, interaction):
+        return await staff_only(interaction)
+
+    async def on_error(self, interaction, error, item):
+        await report_error(interaction, error)
+
+
+async def pn_add(i): await open_picker(i, start_add)
+async def pn_note(i): await open_picker(i, start_note)
+async def pn_manage(i): await open_picker(i, show_runs)
+async def pn_reorder(i): await open_picker(i, show_reorder)
+async def pn_sync(i): await open_picker(i, show_sync)
+async def pn_edit(i): await open_picker(i, show_dest_edit)
+async def pn_remove(i): await open_picker(i, do_remove)
+async def pn_rebuild(i): await open_picker(i, do_rebuild)
+
+
+async def pn_copy(i):
+    if len(bot.db.destinations()) < 2:
+        await i.response.send_message("You need at least two destinations to copy between. "
+                                      "Create or link the target thread first.", ephemeral=True)
+        return
+    await open_picker(i, show_copy_target, "Copy **from** which destination?")
+
+
+async def pn_clear(i):
+    await i.response.send_modal(ClearModal())
+
+
+async def pn_set(i):
+    await i.response.send_message("Pick the forum channel:", view=ForumPicker(), ephemeral=True)
+
+
+async def pn_link(i):
+    await i.response.send_message("Pick the forum channel that contains the thread:",
+                                  view=LinkForumPicker(), ephemeral=True)
+
+
+# ---------------------------------------------------------------- base views
+class StaffView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=600)
+
+    async def interaction_check(self, interaction):
+        return await staff_only(interaction)
+
+    async def on_error(self, interaction, error, item):
+        await report_error(interaction, error)
+
+
+async def open_picker(interaction, callback, prompt="Pick a destination:"):
+    if not bot.db.destinations():
+        await interaction.response.send_message(
+            "No active destinations. Use 'Create a thread' or 'Link a thread' first.", ephemeral=True)
+        return
+    await interaction.response.send_message(prompt, view=DestPicker(callback), ephemeral=True)
+
+
+class DestPicker(StaffView):
+    def __init__(self, callback, exclude=()):
+        super().__init__()
+        self.callback = callback
+        opts = [discord.SelectOption(label=d["name"][:100], value=str(d["id"]))
+                for d in bot.db.destinations() if d["id"] not in exclude][:25]
+        sel = discord.ui.Select(placeholder="Destination", options=opts)
+        sel.callback = self.picked
+        self.sel = sel
+        self.add_item(sel)
+
+    async def picked(self, interaction):
+        await self.callback(interaction, int(self.sel.values[0]))
+
+
+# ---------------------------------------------------------------- add destination
+class ForumPicker(StaffView):
+    @discord.ui.select(cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.forum],
+                       placeholder="Forum channel")
+    async def pick(self, interaction, select):
+        await interaction.response.send_modal(NameModal(select.values[0].id))
+
+
+class NameModal(discord.ui.Modal, title="New destination"):
+    name = discord.ui.TextInput(label="Destination / thread name", max_length=100)
+
+    def __init__(self, forum_id):
+        super().__init__()
+        self.forum_id = forum_id
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction):
+        forum = await bot.channel(self.forum_id)
+        await interaction.response.send_message(
+            f"**{self.name.value.strip()}**\nOptionally pick tags, then choose how to create it. "
+            "An image replaces the text in the thread's first post.",
+            view=SetupView(self.name.value.strip(), forum), ephemeral=True)
+
+
+def tag_options(forum, current=()):
+    return [discord.SelectOption(label=t.name[:100], value=str(t.id), emoji=t.emoji, default=t.id in current)
+            for t in forum.available_tags[:25]]
+
+
+class SetupView(StaffView):
+    def __init__(self, name, forum):
+        super().__init__()
+        self.name, self.forum_id, self.tag_ids = name, forum.id, []
+        self.required = bool(getattr(forum.flags, "require_tag", False))
+        if forum.available_tags:
+            sel = discord.ui.Select(
+                placeholder="Tags (required, max 5)" if self.required else "Tags (optional, max 5)",
+                min_values=1 if self.required else 0,
+                max_values=min(5, len(forum.available_tags[:25])),
+                options=tag_options(forum), row=0)
+            sel.callback = partial(self.tags_chosen, sel)
+            self.add_item(sel)
+
+    async def tags_chosen(self, sel, interaction):
+        self.tag_ids = [int(v) for v in sel.values]
+        await interaction.response.defer()
+
+    async def _ok(self, interaction):
+        if self.required and not self.tag_ids:
+            await interaction.response.send_message("Pick at least one tag first.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Create with image", style=discord.ButtonStyle.success, row=1)
+    async def with_image(self, interaction, button):
+        if not await self._ok(interaction):
+            return
+        await interaction.response.edit_message(
+            content="Upload the image in this channel within 5 minutes.", view=None)
+        got = await ask_upload(interaction, is_image)
+        if got:
+            await create_destination(interaction, self.name, self.forum_id, self.tag_ids, got)
+
+    @discord.ui.button(label="Create without image", style=discord.ButtonStyle.secondary, row=1)
+    async def without_image(self, interaction, button):
+        if not await self._ok(interaction):
+            return
+        await interaction.response.edit_message(content="Creating…", view=None)
+        await create_destination(interaction, self.name, self.forum_id, self.tag_ids, None)
+
+
+async def create_destination(interaction, name, forum_id, tag_ids, upload):
+    img_ch = img_msg = None
+    if upload:
+        _, att = upload
+        try:  # keep the image in the archive channel so the thread can be recreated later
+            img_ch, img_msg = await archive_image(att, f"Destination image: {name}")
+        except discord.HTTPException as e:
+            await interaction.followup.send(f"Could not archive the image: {e}", ephemeral=True)
+            return
+    dest_id = bot.db.add_destination(name, forum_id, ",".join(map(str, tag_ids)), img_ch, img_msg)
+    try:
+        async with bot.lock(dest_id):
+            thread = await bot.ensure_thread(dest_id)
+    except discord.HTTPException as e:
+        bot.db.deactivate(dest_id)
+        await interaction.followup.send(f"Could not create the thread: {e}", ephemeral=True)
+        return
+    if upload:
+        await safe_delete(upload[0])
+    await interaction.followup.send(f"Destination **{name}** created: {thread.jump_url}", ephemeral=True)
+    await bot.refresh_panel()
+
+
+# ---------------------------------------------------------------- link an existing thread
+class LinkForumPicker(StaffView):
+    @discord.ui.select(cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.forum],
+                       placeholder="Forum channel")
+    async def pick(self, interaction, select):
+        await interaction.response.edit_message(content="Loading threads…", view=None)
+        forum = await bot.channel(select.values[0].id)
+        linked = {d["thread_id"] for d in bot.db.destinations()}
+        threads = {t.id: t for t in await interaction.guild.active_threads() if t.parent_id == forum.id}
+        async for t in forum.archived_threads(limit=50):
+            threads.setdefault(t.id, t)
+        free = sorted((t for t in threads.values() if t.id not in linked), key=lambda t: -t.id)
+        if not free:
+            await interaction.edit_original_response(
+                content="No unlinked threads found in that forum.", view=None)
+            return
+        note = "\n(showing the 25 newest)" if len(free) > 25 else ""
+        await interaction.edit_original_response(
+            content="Pick the thread to link:" + note, view=ThreadPicker(free[:25]))
+
+
+class ThreadPicker(StaffView):
+    def __init__(self, threads):
+        super().__init__()
+        self.threads = {t.id: t for t in threads}
+        sel = discord.ui.Select(placeholder="Thread", options=[
+            discord.SelectOption(label=t.name[:100], value=str(t.id),
+                                 description="archived" if t.archived else "active") for t in threads])
+        sel.callback = self.picked
+        self.sel = sel
+        self.add_item(sel)
+
+    async def picked(self, interaction):
+        thread = self.threads[int(self.sel.values[0])]
+        await interaction.response.edit_message(
+            content=f"**{thread.name}**\n{thread.jump_url}\n\n"
+                    "**Link and import posts** copies the thread's existing posts into the bot's archive, so "
+                    "you can reorder them and the bot can recreate them. Video posts become runs (text split "
+                    "by line: tier / version - damage / notes; check them afterwards in *Manage*); every "
+                    "other post is kept as it is.\n"
+                    "**Link only** keeps the existing posts untouched; new items are added after them. "
+                    "You can take the old posts in later with *Sync posts*.",
+            view=LinkConfirm(thread))
+
+
+class LinkConfirm(StaffView):
+    def __init__(self, thread):
+        super().__init__()
+        self.thread = thread
+
+    @discord.ui.button(label="Link and import posts", style=discord.ButtonStyle.success)
+    async def with_import(self, interaction, button):
+        await do_link(interaction, self.thread, True)
+
+    @discord.ui.button(label="Link only", style=discord.ButtonStyle.secondary)
+    async def link_only(self, interaction, button):
+        await do_link(interaction, self.thread, False)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        await interaction.response.edit_message(content="Cancelled.", view=None)
+
+
+async def import_thread_posts(dest_id: int, thread: discord.Thread, progress=None) -> tuple[int, int]:
+    """Copies the thread's existing posts into the archive channel and registers them as already published
+    items, in chronological order. Video posts become runs, every other post is taken over as it is.
+    Returns (runs, other_posts)."""
+    archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+    runs = others = 0
+    async for m in thread.history(limit=None, oldest_first=True):
+        if m.id == thread.id or m.type not in USER_MESSAGE_TYPES:  # starter post / system messages
+            continue
+        if bot.db.run_by_post(m.id):
+            continue
+        if any(is_video(a) for a in m.attachments):
+            d = parse_run_text(m.content)
+            async with bot.lock(dest_id):
+                async with media.Stage() as st:
+                    files = await stage_files(st, m.attachments)
+                    arch = await archive.send(content=format_run(d), files=files,
+                                              allowed_mentions=NOMENTION)
+                rid = bot.db.insert_run(dest_id, d, arch.channel.id, arch.id)
+                bot.db.set_posted(rid, thread.id, m.id)
+            runs += 1
+        elif await adopt_message(dest_id, m):
+            others += 1
+        else:
+            continue
+        if progress and (runs + others) % 5 == 0:
+            await progress(runs + others)
+    return runs, others
+
+
+async def do_link(interaction, thread, import_posts):
+    await interaction.response.edit_message(content="Linking…", view=None)
+    if bot.db.destination_by_thread(thread.id):
+        await interaction.edit_original_response(content="That thread is already linked.")
+        return
+    dest_id = bot.db.add_destination(thread.name, thread.parent_id,
+                                     ",".join(str(t.id) for t in thread.applied_tags), None, None)
+    bot.db.set_thread(dest_id, thread.id)
+    text = f"Linked **{thread.name}**: {thread.jump_url}"
+    if import_posts:
+        async def progress(n):
+            await interaction.edit_original_response(content=f"Importing… {n} posts so far")
+        try:
+            runs, others = await import_thread_posts(dest_id, thread, progress)
+            text += f"\nImported {runs} video posts as runs and {others} other posts."
+        except Exception as e:
+            log.exception("Import failed")
+            text += (f"\nImport stopped early: {e}\nPosts imported so far are kept "
+                     f"({len(bot.db.runs(dest_id))} items).")
+        text += ("\nTo reorder posts made by other people, the bot needs **Manage Messages** in the forum "
+                 "(it deletes the old copy after re-posting).")
+    await interaction.edit_original_response(content=text)
+    await bot.refresh_panel()
+
+
+# ---------------------------------------------------------------- edit destination
+async def show_dest_edit(interaction, dest_id):
+    d = bot.db.destination(dest_id)
+    link = f"\n<#{d['thread_id']}>" if d["thread_id"] else ""
+    await interaction.response.edit_message(content=f"**{d['name']}**{link}\nWhat do you want to change?",
+                                            view=DestActions(dest_id))
+
+
+class DestActions(StaffView):
+    def __init__(self, dest_id):
+        super().__init__()
+        self.dest_id = dest_id
+        on = bool(bot.db.destination(dest_id)["auto_capture"])
+        toggle = discord.ui.Button(label=f"Auto-take posts: {'ON' if on else 'OFF'}", row=1,
+                                   style=discord.ButtonStyle.success if on else discord.ButtonStyle.secondary)
+        toggle.callback = self.toggle
+        self.add_item(toggle)
+
+    async def toggle(self, interaction):
+        d = bot.db.destination(self.dest_id)
+        bot.db.update_destination(self.dest_id, auto_capture=0 if d["auto_capture"] else 1)
+        await interaction.response.edit_message(view=DestActions(self.dest_id))
+
+    @discord.ui.button(label="Rename", style=discord.ButtonStyle.primary, row=0)
+    async def rename(self, interaction, button):
+        await interaction.response.send_modal(RenameModal(self.dest_id))
+
+    @discord.ui.button(label="Tags", style=discord.ButtonStyle.primary, row=0)
+    async def tags(self, interaction, button):
+        d = bot.db.destination(self.dest_id)
+        forum = await bot.channel(d["forum_channel_id"])
+        if not forum.available_tags:
+            await interaction.response.send_message("This forum has no tags. Create them in the forum's settings first.",
+                                                    ephemeral=True)
+            return
+        current = {int(x) for x in d["tag_ids"].split(",") if x}
+        await interaction.response.edit_message(content="Pick the tags (replaces the current ones):",
+                                                view=TagEditView(self.dest_id, forum, current))
+
+    @discord.ui.button(label="Image", style=discord.ButtonStyle.primary, row=0)
+    async def image(self, interaction, button):
+        await interaction.response.edit_message(
+            content="Upload the new image in this channel within 5 minutes.", view=None)
+        got = await ask_upload(interaction, is_image)
+        if not got:
+            return
+        msg, att = got
+        data = await att.read()
+        mk = lambda: discord.File(io.BytesIO(data), filename=att.filename)
+        d = bot.db.destination(self.dest_id)
+        try:
+            archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+            a = await archive.send(content=f"Destination image: {d['name']}", file=mk(), allowed_mentions=NOMENTION)
+            async with bot.lock(self.dest_id):
+                thread = await bot.ensure_thread(self.dest_id)
+                await thread.get_partial_message(thread.id).edit(content=None, attachments=[mk()])
+        except discord.HTTPException as e:
+            await interaction.followup.send(f"Could not update the image: {e}", ephemeral=True)
+            return
+        if d["image_message_id"]:
+            await bot.delete_msg(d["image_channel_id"], d["image_message_id"])
+        bot.db.update_destination(self.dest_id, image_channel_id=a.channel.id, image_message_id=a.id)
+        await safe_delete(msg)
+        await interaction.followup.send(f"Image updated: {thread.jump_url}", ephemeral=True)
+        await bot.refresh_panel()
+
+
+class RenameModal(discord.ui.Modal, title="Rename destination"):
+    name = discord.ui.TextInput(label="New name", max_length=100)
+
+    def __init__(self, dest_id):
+        super().__init__()
+        self.dest_id = dest_id
+        self.name.default = bot.db.destination(dest_id)["name"]
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True)
+        new = self.name.value.strip()
+        async with bot.lock(self.dest_id):
+            thread = await bot.ensure_thread(self.dest_id)
+            await thread.edit(name=new[:100])
+        bot.db.update_destination(self.dest_id, name=new)
+        await interaction.followup.send(f"Renamed to **{new}**: {thread.jump_url}", ephemeral=True)
+        await bot.refresh_panel()
+
+
+class TagEditView(StaffView):
+    def __init__(self, dest_id, forum, current):
+        super().__init__()
+        self.dest_id, self.forum = dest_id, forum
+        required = bool(getattr(forum.flags, "require_tag", False))
+        sel = discord.ui.Select(placeholder="Tags", min_values=1 if required else 0,
+                                max_values=min(5, len(forum.available_tags[:25])),
+                                options=tag_options(forum, current))
+        sel.callback = partial(self.chosen, sel)
+        self.add_item(sel)
+
+    async def chosen(self, sel, interaction):
+        await interaction.response.edit_message(content="Updating tags…", view=None)
+        ids = [int(v) for v in sel.values]
+        try:
+            async with bot.lock(self.dest_id):
+                thread = await bot.ensure_thread(self.dest_id)
+                await thread.edit(applied_tags=[t for t in self.forum.available_tags if t.id in ids])
+        except discord.HTTPException as e:
+            await interaction.edit_original_response(content=f"Could not update the tags: {e}")
+            return
+        bot.db.update_destination(self.dest_id, tag_ids=",".join(map(str, ids)))
+        await interaction.edit_original_response(content=f"Tags updated: {thread.jump_url}")
+
+
+async def do_remove(interaction, dest_id):
+    bot.db.deactivate(dest_id)  # does not destroy videos or old posts
+    await interaction.response.edit_message(
+        content="Destination removed from routing. Videos and existing posts are kept.", view=None)
+    await bot.refresh_panel()
+
+
+async def do_rebuild(interaction, dest_id):
+    await interaction.response.edit_message(content="Republishing…", view=None)
+    bot.db.mark_all_pending(dest_id)
+    await run_publish(interaction, dest_id)
+
+
+# ---------------------------------------------------------------- clear all (new season)
+class ClearModal(discord.ui.Modal, title="Clear all"):
+    password = discord.ui.TextInput(label="Password", max_length=100)
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction):
+        if self.password.value.strip() != CLEAR_PASSWORD:
+            await interaction.response.send_message("Wrong password. Nothing was changed.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "This makes the bot forget **all** threads and empties the archive channel and the database. "
+            "The threads and their posts stay in Discord untouched.\nAre you sure?",
+            view=ClearConfirm(), ephemeral=True)
+
+
+class ClearConfirm(StaffView):
+    @discord.ui.button(label="Yes, clear everything", style=discord.ButtonStyle.danger)
+    async def yes(self, interaction, button):
+        await interaction.response.edit_message(content="Clearing… this can take a while.", view=None)
+        await clear_all(interaction)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction, button):
+        await interaction.response.edit_message(content="Cancelled. Nothing was changed.", view=None)
+
+
+async def clear_all(interaction):
+    """Season reset: forgets every destination/item and empties the archive channel. Threads are NOT touched,
+    so they can be linked again later (Link a thread -> import posts)."""
+    dest_ids = [d["id"] for d in bot.db.destinations()]
+    locks = [bot.lock(i) for i in dest_ids]
+    for l in locks:  # wait for running publishes to finish
+        await l.acquire()
+    try:
+        bot.db.clear_all()  # database first: the bot forgets even if the purge below is interrupted
+        bot._img_cache.clear()
+        deleted = 0
+        archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+        try:
+            deleted = len(await archive.purge(limit=None, bulk=True))
+        except discord.HTTPException as e:
+            log.exception("Archive purge failed")
+            await interaction.edit_original_response(
+                content=f"Database cleared, but emptying the archive failed: {e}\n"
+                        "Delete the rest of the archive channel's messages by hand.")
+            await bot.refresh_panel()
+            return
+    finally:
+        for l in locks:
+            l.release()
+    await interaction.edit_original_response(
+        content=f"Done. Forgot {len(dest_ids)} threads and deleted {deleted} archive messages. "
+                "The old threads were left as they are; add them back with **Link a thread**.")
+    await bot.refresh_panel()
+
+
+# ---------------------------------------------------------------- copy a destination's items to another
+async def show_copy_target(interaction, src_id):
+    if not bot.db.runs(src_id):
+        await interaction.response.edit_message(content="That destination has no items to copy.", view=None)
+        return
+    src = bot.db.destination(src_id)
+    await interaction.response.edit_message(
+        content=f"Copy from **{src['name']}** – now pick the destination to copy **to**:",
+        view=DestPicker(partial(show_copy_confirm, src_id), exclude=(src_id,)))
+
+
+def _count_kinds(items):
+    n = {k: sum(1 for r in items if r["kind"] == k) for k in ("run", "note", "post")}
+    parts = [f"{n['run']} runs"] + ([f"{n['note']} notes"] if n["note"] else []) + \
+            ([f"{n['post']} posts"] if n["post"] else [])
+    return " · ".join(parts)
+
+
+async def show_copy_confirm(src_id, interaction, dst_id):
+    items = bot.db.runs(src_id)
+    src, dst = bot.db.destination(src_id), bot.db.destination(dst_id)
+    text = (f"Copy from **{src['name']}** to **{dst['name']}**\n"
+            f"{len(items)} items ({_count_kinds(items)}). They are added to the **end** of "
+            f"{dst['name']} in the same order; the source stays as it is.")
+    if len(items) > 25:
+        text += "\n-# Picking single items works for the first 25 only; use Copy all for the rest."
+    await interaction.response.edit_message(content=text, view=CopyConfirm(src_id, dst_id, items))
+
+
+class CopyConfirm(StaffView):
+    def __init__(self, src_id, dst_id, items):
+        super().__init__()
+        self.src_id, self.dst_id, self.chosen = src_id, dst_id, None
+        sel = discord.ui.Select(placeholder="Or pick single items to copy (optional)", min_values=0,
+                                max_values=min(25, len(items)), row=0, options=[
+            discord.SelectOption(label=f"#{r['position']} {item_label(r)}"[:100], value=str(r["id"]))
+            for r in items[:25]])
+        sel.callback = partial(self.picked, sel)
+        self.add_item(sel)
+
+    async def picked(self, sel, interaction):
+        self.chosen = [int(v) for v in sel.values] or None
+        self.copy_all.label = f"Copy {len(self.chosen)} selected" if self.chosen else "Copy all"
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="Copy all", style=discord.ButtonStyle.success, row=1)
+    async def copy_all(self, interaction, button):
+        await interaction.response.edit_message(content="Copying…", view=None)
+        await copy_items(interaction, self.src_id, self.dst_id, self.chosen)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=1)
+    async def cancel(self, interaction, button):
+        await interaction.response.edit_message(content="Cancelled.", view=None)
+
+
+async def copy_items(interaction, src_id, dst_id, only_ids=None):
+    """Duplicates items (their archive messages too, so the copies are fully independent: deleting or editing
+    one never touches the other) to the end of another destination, then publishes them there."""
+    wanted = set(only_ids) if only_ids else None
+    items = [r for r in bot.db.runs(src_id) if wanted is None or r["id"] in wanted]
+    archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+    done, missing = 0, 0
+    for r in items:
+        try:
+            ch = await bot.channel(r["archive_channel_id"])
+            old = await ch.fetch_message(r["archive_message_id"])
+        except discord.NotFound:
+            missing += 1  # its archive message was deleted by hand; nothing to copy
+            continue
+        embeds = [e for e in old.embeds if e.type == "rich"]
+        async with media.Stage() as st:  # streamed through disk, not memory
+            files = await stage_files(st, old.attachments)
+            arch = await archive.send(content=old.content or None, files=files, embeds=embeds,
+                                      allowed_mentions=NOMENTION)
+        data = {k: r[k] for k in ("kind", "damage", "tier", "version", "notes", "author")}
+        await insert_item(dst_id, data, arch, None)
+        done += 1
+        if done % 3 == 0:
+            try:
+                await interaction.edit_original_response(content=f"Copying… {done}/{len(items)}")
+            except discord.HTTPException:
+                pass
+    msg = f"Copied {done} items." + (f" {missing} skipped (their archive copy was missing)." if missing else "")
+    try:
+        await interaction.edit_original_response(content=msg + " Publishing…")
+    except discord.HTTPException:
+        pass
+    await run_publish(interaction, dst_id)
+
+
+# ---------------------------------------------------------------- inserting items into the order
+async def insert_item(dest_id: int, data: dict, arch, pos: int | None) -> int:
+    """Registers a new item (run or note) at the given 1-based position (None = last). The new item and
+    everything after it is flagged for re-posting so the thread keeps the stored order."""
+    async with bot.lock(dest_id):
+        ids = bot.db.order(dest_id)
+        idx = len(ids) if pos is None else max(0, min(pos - 1, len(ids)))
+        rid = bot.db.insert_run(dest_id, data, arch.channel.id, arch.id)
+        ids.insert(idx, rid)
+        bot.db.set_order(dest_id, ids)
+        bot.db.mark_pending(ids[idx:])
+    return rid
+
+
+# ---------------------------------------------------------------- add run
+class RunModal(discord.ui.Modal, title="Run details"):
+    def __init__(self, callback, run: dict | None = None):
+        super().__init__()
+        self._cb = callback
+        g = lambda k: (run.get(k) or "") if run else ""
+        TI = discord.ui.TextInput
+        self.damage = TI(label="Damage", default=g("damage"), max_length=50)
+        self.tier = TI(label="Tier", default=g("tier"), max_length=50)
+        self.version = TI(label="Version (optional)", default=g("version"), required=False, max_length=50)
+        self.notes = TI(label="Notes (optional)", default=g("notes"), required=False,
+                        style=discord.TextStyle.paragraph, max_length=1500)
+        for i in (self.damage, self.tier, self.version, self.notes):
+            self.add_item(i)
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self._cb(interaction, {
+            "damage": self.damage.value.strip(),
+            "tier": self.tier.value.strip(),
+            "version": self.version.value.strip() or None,
+            "notes": self.notes.value if self.notes.value.strip() else None,  # line breaks preserved
+        })
+
+
+async def start_add(interaction, dest_id):
+    await interaction.response.send_modal(RunModal(partial(add_flow, dest_id)))
+
+
+async def add_flow(dest_id, interaction, data):
+    await interaction.response.send_message(
+        "Upload the video in this channel within 5 minutes. You can write a position number "
+        "(e.g. `3`) as the message text; empty = last.", ephemeral=True)
+    got = await ask_upload(interaction, is_video)
+    if not got:
+        return
+    msg, att = got
+    txt = msg.content.strip()
+    pos = int(txt) if txt.isdigit() else None
+    async def say(text):
+        await interaction.followup.send(text, ephemeral=True)
+
+    try:
+        archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+        async with media.Stage() as st:
+            files = await stage_files(st, [att], say)  # compresses when over the limit
+            arch = await archive.send(content=format_run(data), files=files, allowed_mentions=NOMENTION)
+    except (media.TooLong, RuntimeError) as e:
+        await interaction.followup.send(f"Could not shrink the video: {e}", ephemeral=True)
+        return
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Could not archive the video: {e}", ephemeral=True)
+        return
+    await insert_item(dest_id, data, arch, pos)
+    await safe_delete(msg)  # the original is gone; the copy lives in the archive
+    await run_publish(interaction, dest_id)
+
+
+# ---------------------------------------------------------------- notes (text, media, or both)
+MAX_NOTE_FILES = 10  # Discord's per-message attachment limit
+
+
+def media_of(msg: discord.Message) -> list[discord.Attachment]:
+    return [a for a in msg.attachments if is_media(a)][:MAX_NOTE_FILES]
+
+
+class NoteModal(discord.ui.Modal, title="Note"):
+    def __init__(self, callback, note: dict | None = None, with_position=False):
+        super().__init__()
+        self._cb = callback
+        self.text = discord.ui.TextInput(label="Text (optional if you add an image or video)",
+                                         style=discord.TextStyle.paragraph, required=False,
+                                         default=(note["notes"] if note else None), max_length=1900)
+        self.add_item(self.text)
+        self.position = None
+        if with_position:
+            self.position = discord.ui.TextInput(label="Position (optional, empty = last)",
+                                                 required=False, max_length=5)
+            self.add_item(self.position)
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction):
+        pos = None
+        if self.position and self.position.value.strip():
+            if not self.position.value.strip().isdigit():
+                await interaction.response.send_message("The position must be a whole number.", ephemeral=True)
+                return
+            pos = int(self.position.value.strip())
+        text = self.text.value if self.text.value.strip() else ""  # text kept exactly as typed
+        await self._cb(interaction, {"text": text, "position": pos})
+
+
+async def start_note(interaction, dest_id):
+    await interaction.response.send_modal(NoteModal(partial(note_add_flow, dest_id), with_position=True))
+
+
+async def note_add_flow(dest_id, interaction, data):
+    await interaction.response.send_message("Add images or videos to this note?",
+                                            view=NoteMediaChoice(dest_id, data), ephemeral=True)
+
+
+UPLOAD_MEDIA_HINT = ("Upload the images and/or videos in this channel within 5 minutes "
+                     f"(one message, up to {MAX_NOTE_FILES} files).")
+
+
+class NoteMediaChoice(StaffView):
+    def __init__(self, dest_id, data):
+        super().__init__()
+        self.dest_id, self.data = dest_id, data
+        if not data["text"]:
+            self.text_only.disabled = True  # nothing to post without media
+
+    @discord.ui.button(label="Add image / video", style=discord.ButtonStyle.primary)
+    async def add_media(self, interaction, button):
+        await interaction.response.edit_message(content=UPLOAD_MEDIA_HINT, view=None)
+        got = await ask_upload(interaction, is_media)
+        if got:
+            await create_note(interaction, self.dest_id, self.data, got[0])
+
+    @discord.ui.button(label="Text only", style=discord.ButtonStyle.success)
+    async def text_only(self, interaction, button):
+        await interaction.response.edit_message(content="Posting…", view=None)
+        await create_note(interaction, self.dest_id, self.data, None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        await interaction.response.edit_message(content="Cancelled.", view=None)
+
+
+async def create_note(interaction, dest_id, data, upload_msg):
+    """Archives the note (text and/or media; big videos are compressed) and publishes it."""
+    text = data["text"]
+
+    async def say(t):
+        await interaction.followup.send(t, ephemeral=True)
+
+    try:
+        archive = await bot.channel(ARCHIVE_CHANNEL_ID)
+        async with media.Stage() as st:
+            files = await stage_files(st, media_of(upload_msg), say) if upload_msg else []
+            arch = await archive.send(content=text or None, files=files, allowed_mentions=NOMENTION)
+    except (media.TooLong, RuntimeError) as e:
+        await interaction.followup.send(f"Could not shrink the video: {e}", ephemeral=True)
+        return
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Could not archive the note: {e}", ephemeral=True)
+        return
+    item = {"kind": "note", "damage": "", "team": "", "tier": "", "version": None, "notes": text or None}
+    await insert_item(dest_id, item, arch, data["position"])
+    if upload_msg:
+        await safe_delete(upload_msg)
+    await run_publish(interaction, dest_id)
+
+
+class NoteActions(StaffView):
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
+    @discord.ui.button(label="Edit text", style=discord.ButtonStyle.primary)
+    async def edit(self, interaction, button):
+        note = bot.db.run(self.run_id)
+        await interaction.response.send_modal(NoteModal(partial(note_edit_flow, self.run_id), note))
+
+    @discord.ui.button(label="Set media", style=discord.ButtonStyle.secondary)
+    async def set_media(self, interaction, button):
+        await interaction.response.edit_message(content=UPLOAD_MEDIA_HINT + " They replace the current ones.",
+                                                view=None)
+        got = await ask_upload(interaction, is_media)
+        if got:
+            await note_media_flow(self.run_id, interaction, got[0])
+
+    @discord.ui.button(label="Remove media", style=discord.ButtonStyle.secondary)
+    async def remove_media(self, interaction, button):
+        if not (bot.db.run(self.run_id)["notes"] or "").strip():
+            await interaction.response.send_message("This note has no text, so its media cannot be removed. "
+                                                    "Add text first, or delete the note.", ephemeral=True)
+            return
+        await interaction.response.edit_message(content="Removing the media…", view=None)
+        await note_media_flow(self.run_id, interaction, None)
+
+    @discord.ui.button(label="Move", style=discord.ButtonStyle.secondary)
+    async def move(self, interaction, button):
+        await interaction.response.send_modal(MoveModal(self.run_id))
+
+    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
+    async def delete(self, interaction, button):
+        await interaction.response.edit_message(content="Delete this note for good?",
+                                                view=ConfirmDelete(self.run_id))
+
+
+async def note_edit_flow(run_id, interaction, data):
+    await interaction.response.defer(ephemeral=True)
+    run = bot.db.run(run_id)
+    if not data["text"] and not await bot.archive_has_files(run):
+        await interaction.followup.send("A note without images or videos needs some text.", ephemeral=True)
+        return
+    bot.db.update_notes(run_id, data["text"] or None)
+    await refresh_run(interaction, run_id)
+
+
+async def note_media_flow(run_id, interaction, upload_msg):
+    """Replaces (upload_msg given) or removes (None) the media of a note, in the archive and in the
+    published post. Files are staged on disk; big videos are compressed."""
+    run = bot.db.run(run_id)
+    if not run:
+        await interaction.followup.send("Item not found.", ephemeral=True)
+        return
+
+    async def say(t):
+        await interaction.followup.send(t, ephemeral=True)
+
+    text = format_run(run) or None
+    try:
+        async with media.Stage() as st:
+            files = await stage_files(st, media_of(upload_msg), say) if upload_msg else []
+            paths = [(f.fp.name, f.filename) for f in files]
+            again = lambda: [discord.File(p, filename=n) for p, n in paths]  # a File can be sent only once
+            async with bot.lock(run["destination_id"]):
+                await bot.edit_message(run["archive_channel_id"], run["archive_message_id"], text, files)
+                posted = None
+                if run["post_message_id"]:
+                    await bot.ensure_thread(run["destination_id"])
+                    try:
+                        posted = await bot.edit_message(run["post_channel_id"], run["post_message_id"], text,
+                                                        again())
+                    except discord.Forbidden:  # still someone else's original: re-post from here on
+                        ids = bot.db.order(run["destination_id"])
+                        bot.db.mark_pending(ids[ids.index(run_id):])
+    except (media.TooLong, RuntimeError) as e:
+        await interaction.followup.send(f"Could not shrink the video: {e}", ephemeral=True)
+        return
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Could not update the media: {e}", ephemeral=True)
+        return
+    if upload_msg:
+        await safe_delete(upload_msg)
+    if posted:
+        await send_confirmation(interaction, [(run, posted)])
+    elif bot.db.pending_runs(run["destination_id"]):
+        await run_publish(interaction, run["destination_id"])
+    else:
+        await interaction.followup.send("Media updated (not published yet).", ephemeral=True)
+
+
+# ---------------------------------------------------------------- reorder (batch)
+async def show_reorder(interaction, dest_id):
+    if len(bot.db.runs(dest_id)) < 2:
+        await interaction.response.edit_message(content="Need at least two items to reorder.", view=None)
+        return
+    view = ReorderView(dest_id)
+    await interaction.response.edit_message(content=view.render(), view=view)
+
+
+class ReorderView(StaffView):
+    """Rearrange the whole list (runs, notes and taken-over posts) locally, then publish once with Apply."""
+    PAGE = 12
+
+    def __init__(self, dest_id):
+        super().__init__()
+        self.dest_id = dest_id
+        rows = bot.db.runs(dest_id)
+        self.runs = {r["id"]: r for r in rows}
+        self.original = [r["id"] for r in rows]
+        self.ids = list(self.original)
+        self.selected, self.page = None, 0
+        self.rebuild()
+
+    @property
+    def last_page(self):
+        return (len(self.ids) - 1) // self.PAGE
+
+    def render(self):
+        lo = self.page * self.PAGE
+        lines = []
+        for idx in range(lo, min(lo + self.PAGE, len(self.ids))):
+            rid = self.ids[idx]
+            was = self.original.index(rid)
+            moved = f"  (was #{was + 1})" if was != idx else ""
+            mark = "▶ " if rid == self.selected else ""
+            lines.append(f"{mark}**#{idx + 1}** {item_label(self.runs[rid])}{moved}"[:130])
+        head = ("**Reorder** – pick an item, then move it. Nothing is published until you press **Apply**.\n"
+                f"Page {self.page + 1}/{self.last_page + 1}\n")
+        return (head + "\n".join(lines))[:1990]
+
+    def rebuild(self):
+        self.clear_items()
+        lo = self.page * self.PAGE
+        opts = [discord.SelectOption(label=f"#{i + 1} {item_label(self.runs[rid])}"[:100],
+                                     value=str(rid), default=rid == self.selected)
+                for i, rid in enumerate(self.ids) if lo <= i < lo + self.PAGE]
+        self.sel = discord.ui.Select(placeholder="Pick an item to move", options=opts, row=0)
+        self.sel.callback = self.pick
+        self.add_item(self.sel)
+        idx = self.ids.index(self.selected) if self.selected else None
+        none = idx is None
+        S = discord.ButtonStyle
+
+        def add(label, cb, row, disabled=False, style=S.secondary):
+            b = discord.ui.Button(label=label, style=style, row=row, disabled=disabled)
+            b.callback = cb
+            self.add_item(b)
+
+        add("▲ Up", partial(self.move, "up"), 1, none or idx == 0)
+        add("▼ Down", partial(self.move, "down"), 1, none or idx == len(self.ids) - 1)
+        add("⤒ Top", partial(self.move, "top"), 1, none or idx == 0)
+        add("⤓ Bottom", partial(self.move, "bottom"), 1, none or idx == len(self.ids) - 1)
+        add("◀ Page", partial(self.turn, -1), 2, self.page == 0)
+        add("Page ▶", partial(self.turn, 1), 2, self.page == self.last_page)
+        add("Apply", self.apply, 2, self.ids == self.original, S.success)
+        add("Cancel", self.cancel, 2, False, S.danger)
+
+    async def refresh(self, interaction):
+        self.rebuild()
+        await interaction.response.edit_message(content=self.render(), view=self)
+
+    async def pick(self, interaction):
+        self.selected = int(self.sel.values[0])
+        await self.refresh(interaction)
+
+    async def move(self, mode, interaction):
+        i = self.ids.index(self.selected)
+        j = {"up": i - 1, "down": i + 1, "top": 0, "bottom": len(self.ids) - 1}[mode]
+        j = max(0, min(j, len(self.ids) - 1))
+        self.ids.insert(j, self.ids.pop(i))
+        self.page = j // self.PAGE
+        await self.refresh(interaction)
+
+    async def turn(self, delta, interaction):
+        self.page += delta
+        await self.refresh(interaction)
+
+    async def cancel(self, interaction):
+        await interaction.response.edit_message(content="Cancelled. Nothing was changed.", view=None)
+
+    async def apply(self, interaction):
+        await interaction.response.edit_message(content="Applying…", view=None)
+        async with bot.lock(self.dest_id):
+            if set(bot.db.order(self.dest_id)) != set(self.original):
+                await interaction.followup.send(
+                    "The list changed while you were editing. Open Reorder again.", ephemeral=True)
+                return
+            first = next(i for i, (a, b) in enumerate(zip(self.original, self.ids)) if a != b)
+            bot.db.set_order(self.dest_id, self.ids)
+            bot.db.mark_pending(self.ids[first:])  # unchanged leading items are left alone
+        await run_publish(interaction, self.dest_id)
+
+
+# ---------------------------------------------------------------- manage items
+async def show_runs(interaction, dest_id, page=0):
+    if not bot.db.runs(dest_id):
+        await interaction.response.edit_message(content="This destination has no items.", view=None)
+        return
+    await interaction.response.edit_message(content="Pick an item:", view=RunPicker(dest_id, page))
+
+
+class RunPicker(StaffView):
+    def __init__(self, dest_id, page=0):
+        super().__init__()
+        self.dest_id, self.page = dest_id, page
+        runs = bot.db.runs(dest_id)
+        self.last = (len(runs) - 1) // 25
+        opts = [discord.SelectOption(label=f"#{r['position']} {item_label(r)}"[:100], value=str(r["id"]))
+                for r in runs[page * 25:(page + 1) * 25]]
+        sel = discord.ui.Select(placeholder=f"Item (page {page + 1}/{self.last + 1})", options=opts)
+        sel.callback = self.picked
+        self.sel = sel
+        self.add_item(sel)
+        if self.last:
+            for label, delta, off in (("◀", -1, page == 0), ("▶", 1, page == self.last)):
+                b = discord.ui.Button(label=label, disabled=off)
+                b.callback = partial(self.turn, delta)
+                self.add_item(b)
+
+    async def turn(self, delta, interaction):
+        await show_runs(interaction, self.dest_id, self.page + delta)
+
+    async def picked(self, interaction):
+        rid = int(self.sel.values[0])
+        r = bot.db.run(rid)
+        if r["kind"] == "note":
+            view, head, body = NoteActions(rid), f"**Position {r['position']}**", format_run(r)
+        elif r["kind"] == "post":
+            who = f" · 📎 {r['author']}" if r["author"] else " · 📎"
+            view, head, body = PostActions(rid), f"**Position {r['position']}**{who}", \
+                format_run(r) or "(attachment)"
+        else:
+            view, head, body = RunActions(rid), f"**Position {r['position']}**", format_run(r)
+        await interaction.response.edit_message(content=f"{head}\n{body}"[:1990], view=view)
+
+
+class RunActions(StaffView):
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
+    @discord.ui.button(label="Edit details", style=discord.ButtonStyle.primary)
+    async def edit(self, interaction, button):
+        run = bot.db.run(self.run_id)
+        await interaction.response.send_modal(RunModal(partial(edit_flow, self.run_id), run))
+
+    @discord.ui.button(label="Move", style=discord.ButtonStyle.secondary)
+    async def move(self, interaction, button):
+        await interaction.response.send_modal(MoveModal(self.run_id))
+
+    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
+    async def delete(self, interaction, button):
+        await interaction.response.edit_message(content="Delete this run for good?",
+                                                view=ConfirmDelete(self.run_id))
+
+
+class PostEditModal(discord.ui.Modal, title="Edit post"):
+    """One free text field for a taken-over post."""
+
+    def __init__(self, run_id, current: str | None):
+        super().__init__()
+        self.run_id = run_id
+        self.text = discord.ui.TextInput(label="Text", style=discord.TextStyle.paragraph, required=False,
+                                         default=current or None, max_length=2000)
+        self.add_item(self.text)
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True)
+        await post_edit_flow(self.run_id, interaction, self.text.value)
+
+
+async def post_edit_flow(run_id, interaction, text: str):
+    """Changes the text of a taken-over post (attachments stay). If the published message is the bot's own
+    it is edited in place; if it is still the other person's original, the bot cannot edit it, so the item
+    and everything after it is re-posted (the original is deleted)."""
+    run = bot.db.run(run_id)
+    if not run:
+        await interaction.followup.send("Item not found.", ephemeral=True)
+        return
+    if not text.strip() and not await bot.archive_has_files(run):
+        await interaction.followup.send("A post without attachments needs some text.", ephemeral=True)
+        return
+    dest_id = run["destination_id"]
+    bot.db.update_notes(run_id, text if text.strip() else None)
+    try:
+        async with bot.lock(dest_id):
+            await bot.edit_text(run["archive_channel_id"], run["archive_message_id"], text or None)
+            own = False
+            if run["post_message_id"]:
+                await bot.ensure_thread(dest_id)
+                ch = await bot.channel(run["post_channel_id"])
+                try:
+                    cur = await ch.fetch_message(run["post_message_id"])
+                    own = bool(bot.user and cur.author.id == bot.user.id)
+                except discord.NotFound:
+                    pass
+            if own:
+                msg = await bot.edit_text(run["post_channel_id"], run["post_message_id"], text or None)
+                await send_confirmation(interaction, [(bot.db.run(run_id), msg)])
+                return
+            ids = bot.db.order(dest_id)
+            bot.db.mark_pending(ids[ids.index(run_id):])
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Could not update the post: {e}", ephemeral=True)
+        return
+    await run_publish(interaction, dest_id)
+
+
+class PostActions(StaffView):
+    """A post taken over from someone else: its text can be edited freely, and it can be moved or deleted."""
+
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
+    @discord.ui.button(label="Edit text", style=discord.ButtonStyle.primary)
+    async def edit(self, interaction, button):
+        await interaction.response.send_modal(PostEditModal(self.run_id, bot.db.run(self.run_id)["notes"]))
+
+    @discord.ui.button(label="Move", style=discord.ButtonStyle.secondary)
+    async def move(self, interaction, button):
+        await interaction.response.send_modal(MoveModal(self.run_id))
+
+    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
+    async def delete(self, interaction, button):
+        await interaction.response.edit_message(content="Delete this post for good?",
+                                                view=ConfirmDelete(self.run_id))
+
+
+class ConfirmDelete(StaffView):
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
+    @discord.ui.button(label="Confirm delete", style=discord.ButtonStyle.danger)
+    async def yes(self, interaction, button):
+        await interaction.response.edit_message(content="Deleting…", view=None)
+        run = bot.db.run(self.run_id)
+        if not run:
+            await interaction.edit_original_response(content="Item not found.")
+            return
+        dest_id = run["destination_id"]
+        original_kept = False
+        async with bot.lock(dest_id):
+            if run["post_message_id"]:
+                await bot.ensure_thread(dest_id)
+                try:
+                    await bot.delete_msg(run["post_channel_id"], run["post_message_id"])
+                except discord.Forbidden:
+                    original_kept = True  # a post by someone else, and the bot lacks Manage Messages
+            await bot.delete_msg(run["archive_channel_id"], run["archive_message_id"])
+            bot.db.delete_run(self.run_id)
+            bot.db.set_order(dest_id, bot.db.order(dest_id))
+        # Deleting does not break the order of the remaining posts, so no republish is needed.
+        await interaction.edit_original_response(
+            content="Deleted." + (" The original message could not be deleted: the bot needs **Manage Messages** "
+                                  "in the forum." if original_kept else ""))
+        await bot.refresh_panel()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction, button):
+        await interaction.response.edit_message(content="Cancelled.", view=None)
+
+
+class MoveModal(discord.ui.Modal, title="Move item"):
+    pos = discord.ui.TextInput(label="New position number", max_length=5)
+
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction):
+        if not self.pos.value.strip().isdigit():
+            await interaction.response.send_message("Enter the position as a whole number.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        run = bot.db.run(self.run_id)
+        if not run:
+            await interaction.followup.send("Item not found.", ephemeral=True)
+            return
+        dest_id = run["destination_id"]
+        async with bot.lock(dest_id):
+            ids = bot.db.order(dest_id)
+            old = ids.index(self.run_id)
+            ids.pop(old)
+            new = max(0, min(int(self.pos.value) - 1, len(ids)))
+            ids.insert(new, self.run_id)
+            if new == old:
+                await interaction.followup.send("The item is already at that position.", ephemeral=True)
+                return
+            bot.db.set_order(dest_id, ids)
+            bot.db.mark_pending(ids[min(old, new):])
+        await run_publish(interaction, dest_id)
+
+
+async def refresh_run(interaction, run_id):
+    """Edits the existing archive + published messages in place (order is unchanged)."""
+    run = bot.db.run(run_id)
+    text = format_run(run)
+    try:
+        async with bot.lock(run["destination_id"]):
+            await bot.edit_text(run["archive_channel_id"], run["archive_message_id"], text)
+            if run["post_message_id"]:
+                await bot.ensure_thread(run["destination_id"])
+                msg = await bot.edit_text(run["post_channel_id"], run["post_message_id"], text)
+                await send_confirmation(interaction, [(run, msg)])
+                return
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Could not update the message: {e}", ephemeral=True)
+        return
+    await interaction.followup.send("Updated (not published yet).", ephemeral=True)
+
+
+async def edit_flow(run_id, interaction, data):
+    await interaction.response.defer(ephemeral=True)
+    bot.db.update_run(run_id, data)
+    await refresh_run(interaction, run_id)
+
+
+if __name__ == "__main__":
+    bot.run(TOKEN, log_handler=None)
