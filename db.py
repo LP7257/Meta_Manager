@@ -1,5 +1,7 @@
 """Kevyt SQLite-kerros. Tallentaa VAIN metatiedot ja Discord-viestien ID:t, ei videoita."""
+import re
 import sqlite3
+import time
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS destinations(
@@ -11,7 +13,9 @@ CREATE TABLE IF NOT EXISTS destinations(
   tag_ids TEXT NOT NULL DEFAULT '',
   image_channel_id INTEGER,
   image_message_id INTEGER,
-  auto_capture INTEGER NOT NULL DEFAULT 1);
+  auto_capture INTEGER NOT NULL DEFAULT 1,
+  wip INTEGER NOT NULL DEFAULT 0,
+  capture_from INTEGER);
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   destination_id INTEGER NOT NULL REFERENCES destinations(id),
@@ -29,7 +33,20 @@ CREATE TABLE IF NOT EXISTS pending_delete(
   channel_id INTEGER NOT NULL, message_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS removed_runs(
+  run_id INTEGER, destination_id INTEGER, kind TEXT, label TEXT,
+  archive_channel_id INTEGER, archive_message_id INTEGER, reason TEXT, removed_at INTEGER);
 """
+
+
+def now_snowflake() -> int:
+    """A Discord id for 'now': messages with a bigger id were posted later."""
+    return (int(time.time() * 1000) - 1420070400000) << 22
+
+
+def name_key(name: str):
+    """Natural sort key: 'M1 Cawl 10' comes after 'M1 Cawl 9', case is ignored."""
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", (name or "").casefold())]
 
 
 class DB:
@@ -39,9 +56,12 @@ class DB:
         self.c.executescript(SCHEMA)
         cols = {r["name"] for r in self.c.execute("PRAGMA table_info(destinations)")}
         for col, ddl in (("tag_ids", "TEXT NOT NULL DEFAULT ''"), ("image_channel_id", "INTEGER"),
-                         ("image_message_id", "INTEGER"), ("auto_capture", "INTEGER NOT NULL DEFAULT 1")):
+                         ("image_message_id", "INTEGER"), ("auto_capture", "INTEGER NOT NULL DEFAULT 1"),
+                         ("wip", "INTEGER NOT NULL DEFAULT 0"), ("capture_from", "INTEGER")):
             if col not in cols:  # migrate older databases
                 self.c.execute(f"ALTER TABLE destinations ADD COLUMN {col} {ddl}")
+                if col == "capture_from":  # existing destinations: take in new posts from now on only
+                    self.c.execute("UPDATE destinations SET capture_from=?", (now_snowflake(),))
         run_cols = {r["name"] for r in self.c.execute("PRAGMA table_info(runs)")}
         # kind: 'run' (video), 'note' (text / text + image) or 'post' (taken over from another person)
         for col, ddl in (("kind", "TEXT NOT NULL DEFAULT 'run'"), ("author", "TEXT NOT NULL DEFAULT ''"),
@@ -70,7 +90,8 @@ class DB:
             name, forum_channel_id, tag_ids, image_channel_id, image_message_id).lastrowid
 
     def update_destination(self, dest_id, **fields):
-        allowed = {"name", "tag_ids", "image_channel_id", "image_message_id", "auto_capture"}
+        allowed = {"name", "tag_ids", "image_channel_id", "image_message_id", "auto_capture", "wip",
+                   "capture_from"}
         assert set(fields) <= allowed
         sets = ", ".join(f"{k}=?" for k in fields)
         self._do(f"UPDATE destinations SET {sets} WHERE id=?", *fields.values(), dest_id)
@@ -93,6 +114,7 @@ class DB:
             self.c.execute("DELETE FROM runs")
             self.c.execute("DELETE FROM destinations")
             self.c.execute("DELETE FROM pending_delete")
+            self.c.execute("DELETE FROM removed_runs")
 
     # --- settings (panel message, panel images) ---
     def get_setting(self, key, default=None):
@@ -107,7 +129,9 @@ class DB:
         self._do("DELETE FROM settings WHERE key=?", key)
 
     def destinations(self):
-        return self._all("SELECT * FROM destinations WHERE active=1 ORDER BY id")
+        """Active destinations in reverse alphabetical order (M3 before M1 before L5 ...)."""
+        return sorted(self._all("SELECT * FROM destinations WHERE active=1"),
+                      key=lambda d: name_key(d["name"]), reverse=True)
 
     def destination(self, dest_id):
         return self._one("SELECT * FROM destinations WHERE id=?", dest_id)
@@ -172,14 +196,25 @@ class DB:
     def delete_run(self, run_id):
         self._do("DELETE FROM runs WHERE id=?", run_id)
 
+    def forget_run(self, run_id, label, reason):
+        """Drops an item from the list after its message was deleted by hand in Discord. Its archive copy is
+        NOT deleted (it stays until Clear all); the removal is recorded in removed_runs. The remaining items
+        are renumbered 1..n."""
+        r = self.run(run_id)
+        if not r:
+            return
+        with self.c:
+            self.c.execute("INSERT INTO removed_runs VALUES(?,?,?,?,?,?,?,?)",
+                           (run_id, r["destination_id"], r["kind"], label, r["archive_channel_id"],
+                            r["archive_message_id"], reason, int(time.time())))
+            self.c.execute("DELETE FROM runs WHERE id=?", (run_id,))
+        self.set_order(r["destination_id"], self.order(r["destination_id"]))
+
     # --- julkaisun tila ---
     def mark_pending(self, ids):
         with self.c:
             for rid in ids:
                 self.c.execute("UPDATE runs SET needs_publish=1 WHERE id=?", (rid,))
-
-    def mark_all_pending(self, dest_id):
-        self._do("UPDATE runs SET needs_publish=1 WHERE destination_id=?", dest_id)
 
     def pending_runs(self, dest_id):
         return self._all("SELECT * FROM runs WHERE destination_id=? AND needs_publish=1 "

@@ -8,12 +8,14 @@ import re
 from zoneinfo import ZoneInfo
 from functools import partial
 
+import aiohttp
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from db import DB
+from db import DB, name_key
 import media
+import season
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -32,6 +34,9 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 USER_MESSAGE_TYPES = (discord.MessageType.default, discord.MessageType.reply)
 PANEL_TEXT_BUDGET = 3500  # characters of the destination list on the panel (Discord limit ~4000 per message)
 CLEAR_PASSWORD = os.getenv("CLEAR_PASSWORD", "admin")
+SEASON_PASSWORD = os.getenv("SEASON_PASSWORD", "admin1")
+META_CATEGORY_ID = int(os.getenv("META_CATEGORY_ID", "1464592412344320186"))  # "GR Meta & Theory"
+SEASON_SLOT_OFFSET = int(os.getenv("SEASON_SLOT_OFFSET", "9"))  # game season slot = our season number + 9
 ACCENT = discord.Colour.from_rgb(124, 92, 255)
 INFO_IMAGE = os.path.join(BASE_DIR, "assets", "info.png")
 DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "meta.db")
@@ -88,13 +93,32 @@ def _first_line(text: str | None, limit: int) -> str:
 
 
 def item_label(r: dict) -> str:
-    """Short label for lists and menus."""
+    """Short label for lists and menus. A run is 'variant - damage' (just the damage if it has no variant)."""
     if r.get("kind") == "note":
         return "📝 " + (_first_line(r["notes"], 60) or "(media)")
     if r.get("kind") == "post":
         who = f"{r['author']}: " if r.get("author") else ""
         return "📎 " + who + (_first_line(r["notes"], 50) or "attachment")
-    return f"{r['tier']} | {r['damage']}"
+    return f"{r['version']} - {r['damage']}" if r.get("version") else (r["damage"] or "-")
+
+
+def tier_from_name(name: str | None) -> str:
+    """Tier preset from a folder name: its first letter and number, 'M3 Lion 1' -> 'M3'. '' if none."""
+    m = re.match(r"\s*([A-Za-z])\s*(\d+)\b", name or "")
+    return f"{m.group(1).upper()}{m.group(2)}" if m else ""
+
+
+def dest_option(d: dict, **kw) -> discord.SelectOption:
+    """A destination in a dropdown menu. WIP folders get a 🚧 marker and 'WIP' (never in the thread name)."""
+    if d.get("wip"):
+        return discord.SelectOption(label=d["name"][:100], value=str(d["id"]), emoji="🚧", description="WIP", **kw)
+    return discord.SelectOption(label=d["name"][:100], value=str(d["id"]), **kw)
+
+
+def is_librarian_text(text: str | None) -> bool:
+    """The Theory Librarian's contents post ('Runs' heading) or its '[↑ Contents](…)' link."""
+    t = (text or "").lstrip()
+    return t.startswith("[↑ Contents]") or t.split("\n", 1)[0].strip() == "Runs"
 
 
 def link_label(r: dict) -> str:
@@ -281,13 +305,22 @@ class MetaBot(commands.Bot):
                 await self.publish_pending(d["id"])
             except Exception:
                 log.exception("Could not resume publishing (destination %s)", d["id"])
+        # Catch up on what happened while the bot was offline: posts deleted by hand drop off the list,
+        # new posts by people are taken in (this replaced the Sync posts and Republish buttons).
+        for d in self.db.destinations():
+            try:
+                res = await reconcile(d["id"], adopt=True)
+                if any(res.values()):
+                    log.info("Startup check %s: %s", d["name"], res)
+            except Exception:
+                log.exception("Startup check failed (destination %s)", d["id"])
         await self.refresh_panel()
 
     async def on_message(self, message: discord.Message):
         """Posts that other people add to a managed thread (a forward, a screenshot, a comment) are taken
         over automatically, so they can be moved, reordered and deleted like every other item."""
         ch = message.channel
-        if not isinstance(ch, discord.Thread) or (self.user and message.author.id == self.user.id):
+        if not isinstance(ch, discord.Thread) or message.author.bot:  # bots (this one, the Librarian, webhooks)
             return
         if message.id == ch.id or message.type not in USER_MESSAGE_TYPES:  # starter post / system messages
             return
@@ -303,6 +336,38 @@ class MetaBot(commands.Bot):
             log.exception("Could not take over post %s", message.id)
             return
         if item:
+            await self.refresh_panel()
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        await self.forget_deleted([payload.message_id])
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        await self.forget_deleted(list(payload.message_ids))
+
+    async def forget_deleted(self, message_ids):
+        """A published item's message was deleted in Discord (by hand, not by the bot): the item drops off the
+        list. Its archive copy stays until Clear all. Messages the bot deletes itself when re-posting are no
+        longer tracked at that point, so they never match here."""
+        changed = False
+        for mid in message_ids:
+            r = self.db.run_by_post(mid)
+            if not r:
+                continue
+            async with self.lock(r["destination_id"]):
+                r = self.db.run_by_post(mid)  # may have been re-posted or deleted while waiting
+                if r:
+                    self.db.forget_run(r["id"], item_label(r), "message deleted in Discord")
+                    log.info("Item %s dropped: its message %s was deleted in Discord", r["id"], mid)
+                    changed = True
+        if changed:
+            await self.refresh_panel()
+
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent):
+        """A linked thread was deleted in Discord: the destination drops off the panel (archive copies stay)."""
+        d = self.db.destination_by_thread(payload.thread_id)
+        if d:
+            self.db.deactivate(d["id"])
+            log.info("Destination %s unlinked: its thread was deleted in Discord", d["name"])
             await self.refresh_panel()
 
     async def channel(self, channel_id: int):
@@ -581,7 +646,10 @@ async def adopt_message(dest_id: int, message: discord.Message, *, index: int | 
     A copy (text, files, rich embeds) goes to the archive channel, the item is registered with the original
     message as its published post, and from then on it is moved, reordered and deleted like any other item.
     index = place in the order (None = last). pending = flag it (and everything after it) for re-posting.
-    Returns the item, or None when there was nothing to take (empty message, or already known)."""
+    Returns the item, or None when there was nothing to take (empty message, a bot's post, or already known).
+    Bots' posts (the Theory Librarian's contents post and its '↑ Contents' link, webhooks) are never taken."""
+    if message.author.bot:
+        return None
     text, attachments, embeds = message_payload(message)
     if not (text.strip() or attachments or embeds):
         return None
@@ -613,14 +681,17 @@ async def adopt_message(dest_id: int, message: discord.Message, *, index: int | 
 
 
 async def sync_thread_posts(dest_id: int, thread: discord.Thread) -> int:
-    """Takes over every message in the thread the bot does not know yet (not written by the bot itself).
-    Each one is placed where it chronologically belongs, so nothing has to be re-posted. Returns the count."""
+    """Takes over every message by a person in the thread the bot does not know yet. Each one is placed where
+    it chronologically belongs, so nothing has to be re-posted. Messages from before the destination's
+    capture point (a thread linked with 'Link only') are left alone. Returns the count."""
     await bot.publish_pending(dest_id)  # published message ids must match the stored order first
+    after = bot.db.destination(dest_id).get("capture_from")
     taken = 0
-    async for m in thread.history(limit=None, oldest_first=True):
+    async for m in thread.history(limit=None, oldest_first=True,
+                                  after=discord.Object(after) if after else None):
         if m.id == thread.id or m.type not in USER_MESSAGE_TYPES:
             continue
-        if bot.user and m.author.id == bot.user.id:
+        if m.author.bot:
             continue
         if bot.db.run_by_post(m.id):
             continue
@@ -630,33 +701,87 @@ async def sync_thread_posts(dest_id: int, thread: discord.Thread) -> int:
     return taken
 
 
-async def show_sync(interaction, dest_id):
-    await interaction.response.edit_message(content="Scanning the thread…", view=None)
+async def reconcile(dest_id: int, adopt: bool = False) -> dict:
+    """Makes the list match the thread as it is right now.
+    • An item whose message was deleted by hand drops off the list. Its archive copy stays until Clear all.
+    • Items an older version took over from a bot (the Theory Librarian's contents post and '↑ Contents'
+      link) are removed for good, archive copy included; a copy this bot re-posted of one is deleted too.
+    • adopt=True (at startup): posts by people made while the bot was offline are taken in (was 'Sync posts').
+    • The thread itself was deleted: the destination is unlinked.
+    Returns counts: dropped, librarian, taken, unlinked."""
+    res = {"dropped": 0, "librarian": 0, "taken": 0, "unlinked": 0}
     d = bot.db.destination(dest_id)
-    if not d["thread_id"]:
-        await interaction.edit_original_response(content="This destination has no thread yet.")
-        return
+    if not d or not d["active"] or not d["thread_id"]:
+        return res
+
+    def unlink():
+        bot.db.deactivate(dest_id)
+        res["unlinked"] = 1
+        log.info("Destination %s unlinked: its thread no longer exists", d["name"])
+        return res
+
     try:
-        thread = await bot.ensure_thread(dest_id)
-        taken = await sync_thread_posts(dest_id, thread)
-    except Exception as e:
-        log.exception("Sync failed")
-        await interaction.edit_original_response(content=f"Sync failed: {e}")
+        thread = await bot.channel(d["thread_id"])
+    except discord.NotFound:
+        return unlink()
+    except discord.Forbidden:
+        return res  # cannot see it: leave everything as it is
+    me = bot.user.id if bot.user else 0
+    async with bot.lock(dest_id):
+        try:
+            present = {m.id: m async for m in thread.history(limit=None)}
+        except discord.NotFound as e:
+            if getattr(e, "code", None) == 10003:  # Unknown Channel
+                return unlink()
+            raise
+        except discord.Forbidden:
+            return res
+        for r in bot.db.runs(dest_id):
+            mid = r["post_message_id"]
+            if not mid:
+                continue  # waiting for its first publish
+            m = present.get(mid)
+            junk = r["kind"] == "post" and (
+                (m is not None and m.author.bot and m.author.id != me)
+                or (is_librarian_text(r["notes"]) and (m is None or m.author.bot)))
+            if junk:
+                if m is not None and m.author.id == me:
+                    await bot.delete_msg(r["post_channel_id"], mid)  # our own re-posted copy of it
+                try:
+                    await bot.delete_msg(r["archive_channel_id"], r["archive_message_id"])
+                except discord.HTTPException:
+                    pass
+                bot.db.delete_run(r["id"])
+                res["librarian"] += 1
+            elif m is None:
+                bot.db.forget_run(r["id"], item_label(r), "message deleted in Discord (found by check)")
+                res["dropped"] += 1
+        bot.db.set_order(dest_id, bot.db.order(dest_id))
+    if adopt and d["auto_capture"]:
+        res["taken"] = await sync_thread_posts(dest_id, thread)
+    return res
+
+
+async def check_quietly(dest_id: int):
+    """reconcile() without taking in new posts; errors are logged, never shown."""
+    try:
+        res = await reconcile(dest_id)
+    except Exception:
+        log.exception("Check failed (destination %s)", dest_id)
         return
-    await interaction.edit_original_response(
-        content=(f"Took over {taken} post{'s' if taken != 1 else ''}. "
-                 "They are in the list now: use Manage or Reorder to move or delete them."
-                 if taken else "Nothing new: every post in the thread is already in the list."))
-    await bot.refresh_panel()
+    if any(res.values()):
+        log.info("Check %s: %s", dest_id, res)
+        await bot.refresh_panel()
 
 
 # ---------------------------------------------------------------- info message (Components V2)
 INFO_SECTIONS = [
     "## Threads/Destinations\n"
     "A destination is a forum thread that holds an ordered list of **runs**, **notes** and **posts by "
-    "others**.\n"
+    "others**. The panel and every menu list them in reverse alphabetical order (M3 before M1 before L5).\n"
     "• **Create a thread** – pick a forum, name a thread, optionally set tags and an image for the first post.\n"
-    "• **Edit a thread** – rename it, change its tags or image.\n"
+    "• **Edit a thread** – rename it, change its tags or image, switch **WIP** on or off. WIP shows as 🚧 on "
+    "the panel and in the menus only; the thread's name is not changed.\n"
     "• **Copy a thread** – copies the items of one destination to the end of another (all, or picked "
     "ones). The copies are independent: editing or deleting one never touches the other.\n"
     "• **Link a thread** – adopt a thread someone made by hand / theory librarian, optionally importing its posts.\n"
@@ -668,8 +793,9 @@ INFO_SECTIONS = [
     "last).\n"
     "Every run is posted as:\n"
     "```\n-# Tier - Damage - Season\n**Variant**\n\nNotes\n```"
-    "Tier is a letter and a number (e.g. `M3`). Season (`SXXX`) is filled in automatically and goes up by "
-    "one every 14 days. Variant and notes are optional. Notes keep your line breaks exactly as typed.",
+    "Tier is filled in from the folder name (`M3 Lion 1` → `M3`) and can be changed. Season (`SXXX`) is filled "
+    "in automatically and goes up by one every 14 days. Variant and notes are optional. Notes keep your line "
+    "breaks exactly as typed.",
 
     "## Notes\n"
     "**Add note/pic** adds text, images, videos or any mix of them (up to 10 files, text optional). Notes "
@@ -677,26 +803,37 @@ INFO_SECTIONS = [
     "runs. Big videos are compressed automatically.",
 
     "## Posts by others\n"
-    "Whatever someone else posts in a destination thread (a forwarded message, a screenshot, a comment) is "
-    "taken into the list automatically, at the end. From then on it can be moved, reordered and deleted "
-    "like any other item, and its text can be edited freely in **Manage**. **Sync posts** takes in posts made while the bot was offline. The automatic part "
-    "can be switched off per destination in **Edit destination → Auto-take posts**.\n"
+    "Whatever a person posts in a destination thread (a forwarded message, a screenshot, a comment) is "
+    "taken into the list automatically, at the end, also when it was posted while the bot was offline. "
+    "From then on it can be moved, reordered and deleted like any other item, and its text can be edited "
+    "freely in **Manage**. Posts by bots (the Theory Librarian's contents post and its ↑ Contents link) are "
+    "never taken. The automatic part can be switched off per destination in **Edit a thread → Auto-take "
+    "posts**.\n"
     "The bot needs **Manage Messages** in the forum to delete the originals when it re-posts them. Forwards "
     "are re-posted as normal messages (text and files).",
 
     "## Order\n"
-    "**Manage** edits, moves or deletes a single item. **Reorder** rearranges the whole list; press "
-    "**Apply** and the bot re-posts everything from the first changed position, then deletes the old posts. "
-    "Re-posting creates new messages, so their links change.",
+    "**Manage runs** lists the items that are in the thread right now, as `variant - damage`, and edits, moves "
+    "or deletes a single item. **Reorder** rearranges the whole list; press **Apply** and the bot re-posts "
+    "everything from the first changed position, then deletes the old posts. Re-posting creates new "
+    "messages, so their links change.\n"
+    "A post deleted by hand in Discord drops off the list by itself; its copy stays in the archive channel "
+    "until **Clear all**.",
 
     "## After publishing\n"
     "You get a private message listing the new post links in order, as `# variant - damage link`, "
     "followed by the reminder to update the meta runs on the website.",
 
+    "## Season folders\n"
+    "**Season folders** (password) reads the next season from the game itself (no game install needed) and "
+    "shows the folders it would make: L1–L3 the boss, L4–M3 the boss and both side bosses, each with its "
+    "own map number (`M3 Lion 1`, `M3 Forcas 3`). Nothing happens until you press **Create folders**. New "
+    "folders get the map image, the boss and tier tags and are locked; a closed folder with the same name "
+    "is opened again instead. All of them are linked here. Run it in the last days of a season.",
+
     "## Good to know\n"
     "• **Clear all** (password) is for a new season: the bot forgets every thread and the archive and "
     "database are emptied. Threads and their posts stay in Discord and can be linked again later.\n"
-    "• Rebublish is the fix button if someone for example manually deletes runs/threads, it will return them in order.\n"
     "• The archive channel is the bot's memory. Never delete messages there.\n"
     "• Videos over the size limit (`MAX_UPLOAD_MB`) are compressed automatically.\n"
     "• The bot only works in this channel; channel permissions decide who can use it.",
@@ -747,7 +884,8 @@ class PanelLayout(discord.ui.LayoutView):
             lines, used, budget = [], 0, PANEL_TEXT_BUDGET
             for n, d in enumerate(dests):
                 link = f"<#{d['thread_id']}>" if d["thread_id"] else "*no thread yet*"
-                line = (f"**{discord.utils.escape_markdown(d['name'])}** · "
+                wip = " · 🚧 `WIP`" if d.get("wip") else ""
+                line = (f"**{discord.utils.escape_markdown(d['name'])}**{wip} · "
                         f"{describe(*counts.get(d['id'], (0, 0, 0)))} · {link}")
                 if used + len(line) + 1 > budget:
                     lines.append(f"-# +{len(dests) - n} more destinations")
@@ -765,8 +903,7 @@ class PanelLayout(discord.ui.LayoutView):
             _btn("Add note/pic", S.success, "meta:note", pn_note, "📎")))
         kids.append(discord.ui.ActionRow(
             _btn("Manage runs", S.primary, "meta:manage", pn_manage, "📖"),
-            _btn("Reorder", S.primary, "meta:reorder", pn_reorder, "↕️"),
-            _btn("Sync posts", S.primary, "meta:sync", pn_sync, "🔄")))
+            _btn("Reorder", S.primary, "meta:reorder", pn_reorder, "↕️")))
         kids.append(discord.ui.ActionRow(
             _btn("Create a thread", S.secondary, "meta:set", pn_set, "📁"),
             _btn("Edit a thread", S.secondary, "meta:editdest", pn_edit, "✏️"),
@@ -775,7 +912,7 @@ class PanelLayout(discord.ui.LayoutView):
             _btn("Link a thread", S.secondary, "meta:link", pn_link, "🔗"),
             _btn("Unlink a thread", S.secondary, "meta:remove", pn_remove, "⛓️‍💥")))
         kids.append(discord.ui.ActionRow(
-            _btn("Republish", S.danger, "meta:rebuild", pn_rebuild, "📨"),
+            _btn("Season folders", S.danger, "meta:season", pn_season, "🗓️"),
             _btn("Clear all", S.danger, "meta:clearall", pn_clear, "🧹")))
         self.add_item(discord.ui.Container(*kids, accent_colour=ACCENT))
 
@@ -790,10 +927,8 @@ async def pn_add(i): await open_picker(i, start_add)
 async def pn_note(i): await open_picker(i, start_note)
 async def pn_manage(i): await open_picker(i, show_runs)
 async def pn_reorder(i): await open_picker(i, show_reorder)
-async def pn_sync(i): await open_picker(i, show_sync)
 async def pn_edit(i): await open_picker(i, show_dest_edit)
 async def pn_remove(i): await open_picker(i, do_remove)
-async def pn_rebuild(i): await open_picker(i, do_rebuild)
 
 
 async def pn_copy(i):
@@ -806,6 +941,10 @@ async def pn_copy(i):
 
 async def pn_clear(i):
     await i.response.send_modal(ClearModal())
+
+
+async def pn_season(i):
+    await i.response.send_modal(SeasonModal())
 
 
 async def pn_set(i):
@@ -846,8 +985,7 @@ class DestPicker(StaffView):
         dests = [d for d in bot.db.destinations() if d["id"] not in exclude]
         last = max(0, (len(dests) - 1) // 25)
         self.page = page = min(page, last)
-        opts = [discord.SelectOption(label=d["name"][:100], value=str(d["id"]))
-                for d in dests[page * 25:(page + 1) * 25]]
+        opts = [dest_option(d) for d in dests[page * 25:(page + 1) * 25]]
         sel = discord.ui.Select(placeholder=f"Destination (page {page + 1}/{last + 1})" if last else
                                 "Destination", options=opts)
         sel.callback = self.picked
@@ -978,26 +1116,39 @@ class LinkForumPicker(StaffView):
         except discord.Forbidden:
             archived_note = ("\n-# Archived posts are not listed: the bot lacks Read Message History in "
                              f"{forum.mention}.")
-        free = sorted((t for t in threads.values() if t.id not in linked), key=lambda t: -t.id)
+        free = sorted((t for t in threads.values() if t.id not in linked), key=lambda t: name_key(t.name),
+                      reverse=True)
         if not free:
             await interaction.edit_original_response(
                 content="No unlinked threads found in that forum." + archived_note, view=None)
             return
-        note = "\n(showing the 25 newest)" if len(free) > 25 else ""
         await interaction.edit_original_response(
-            content="Pick the thread to link:" + note + archived_note, view=ThreadPicker(free[:25]))
+            content="Pick the thread to link:" + archived_note, view=ThreadPicker(free))
 
 
 class ThreadPicker(StaffView):
-    def __init__(self, threads):
+    """Unlinked threads in reverse alphabetical order; 25 per page."""
+
+    def __init__(self, threads, page=0):
         super().__init__()
-        self.threads = {t.id: t for t in threads}
-        sel = discord.ui.Select(placeholder="Thread", options=[
+        self.all, last = threads, max(0, (len(threads) - 1) // 25)
+        self.page = page = min(page, last)
+        shown = threads[page * 25:(page + 1) * 25]
+        self.threads = {t.id: t for t in shown}
+        sel = discord.ui.Select(placeholder=f"Thread (page {page + 1}/{last + 1})" if last else "Thread", options=[
             discord.SelectOption(label=t.name[:100], value=str(t.id),
-                                 description="archived" if t.archived else "active") for t in threads])
+                                 description="archived" if t.archived else "active") for t in shown])
         sel.callback = self.picked
         self.sel = sel
         self.add_item(sel)
+        if last:
+            for label, delta, off in (("◀", -1, page == 0), ("▶", 1, page == last)):
+                b = discord.ui.Button(label=label, disabled=off)
+                b.callback = partial(self.turn, delta)
+                self.add_item(b)
+
+    async def turn(self, delta, interaction):
+        await interaction.response.edit_message(view=ThreadPicker(self.all, self.page + delta))
 
     async def picked(self, interaction):
         thread = self.threads[int(self.sel.values[0])]
@@ -1007,8 +1158,8 @@ class ThreadPicker(StaffView):
                     "you can reorder them and the bot can recreate them. Video posts become runs (text split "
                     "from the run format; check them afterwards in *Manage*); every "
                     "other post is kept as it is.\n"
-                    "**Link only** keeps the existing posts untouched; new items are added after them. "
-                    "You can take the old posts in later with *Sync posts*.",
+                    "**Link only** keeps the existing posts untouched and out of the list; new items and "
+                    "new posts are added after them.",
             view=LinkConfirm(thread))
 
 
@@ -1036,13 +1187,16 @@ async def import_thread_posts(dest_id: int, thread: discord.Thread, progress=Non
     Returns (runs, other_posts)."""
     archive = await bot.channel(ARCHIVE_CHANNEL_ID)
     runs = others = 0
+    folder_tier = tier_from_name(thread.name)
     async for m in thread.history(limit=None, oldest_first=True):
         if m.id == thread.id or m.type not in USER_MESSAGE_TYPES:  # starter post / system messages
             continue
-        if bot.db.run_by_post(m.id):
+        if m.author.bot or bot.db.run_by_post(m.id):  # bots' posts (e.g. the Librarian's) are left alone
             continue
         if any(is_video(a) for a in m.attachments):
             d = parse_run_text(m.content)
+            if d["tier"] == "-" and folder_tier:
+                d["tier"] = folder_tier
             async with bot.lock(dest_id):
                 async with media.Stage() as st:
                     files = await stage_files(st, m.attachments)
@@ -1068,6 +1222,8 @@ async def do_link(interaction, thread, import_posts):
     dest_id = bot.db.add_destination(thread.name, thread.parent_id,
                                      ",".join(str(t.id) for t in thread.applied_tags), None, None)
     bot.db.set_thread(dest_id, thread.id)
+    if not import_posts:  # the existing posts stay out of the list; only new ones are taken in
+        bot.db.update_destination(dest_id, capture_from=discord.utils.time_snowflake(discord.utils.utcnow()))
     text = f"Linked **{thread.name}**: {thread.jump_url}"
     if import_posts:
         async def progress(n):
@@ -1097,16 +1253,29 @@ class DestActions(StaffView):
     def __init__(self, dest_id):
         super().__init__()
         self.dest_id = dest_id
-        on = bool(bot.db.destination(dest_id)["auto_capture"])
+        d = bot.db.destination(dest_id)
+        on = bool(d["auto_capture"])
         toggle = discord.ui.Button(label=f"Auto-take posts: {'ON' if on else 'OFF'}", row=1,
                                    style=discord.ButtonStyle.success if on else discord.ButtonStyle.secondary)
         toggle.callback = self.toggle
         self.add_item(toggle)
+        wip = bool(d.get("wip"))
+        wip_btn = discord.ui.Button(label=f"WIP: {'ON' if wip else 'OFF'}", emoji="🚧", row=1,
+                                    style=discord.ButtonStyle.success if wip else discord.ButtonStyle.secondary)
+        wip_btn.callback = self.toggle_wip
+        self.add_item(wip_btn)
 
     async def toggle(self, interaction):
         d = bot.db.destination(self.dest_id)
         bot.db.update_destination(self.dest_id, auto_capture=0 if d["auto_capture"] else 1)
         await interaction.response.edit_message(view=DestActions(self.dest_id))
+
+    async def toggle_wip(self, interaction):
+        """WIP is only a marker on the panel and in the menus; the thread's name is not touched."""
+        d = bot.db.destination(self.dest_id)
+        bot.db.update_destination(self.dest_id, wip=0 if d.get("wip") else 1)
+        await interaction.response.edit_message(view=DestActions(self.dest_id))
+        await bot.refresh_panel()
 
     @discord.ui.button(label="Rename", style=discord.ButtonStyle.primary, row=0)
     async def rename(self, interaction, button):
@@ -1206,12 +1375,6 @@ async def do_remove(interaction, dest_id):
     await bot.refresh_panel()
 
 
-async def do_rebuild(interaction, dest_id):
-    await interaction.response.edit_message(content="Republishing…", view=None)
-    bot.db.mark_all_pending(dest_id)
-    await run_publish(interaction, dest_id)
-
-
 # ---------------------------------------------------------------- clear all (new season)
 class ClearModal(discord.ui.Modal, title="Clear all"):
     password = discord.ui.TextInput(label="Password", max_length=100)
@@ -1268,6 +1431,210 @@ async def clear_all(interaction):
         content=f"Done. Forgot {len(dest_ids)} threads and deleted {deleted} archive messages. "
                 "The old threads were left as they are; add them back with **Link a thread**.")
     await bot.refresh_panel()
+
+
+# ---------------------------------------------------------------- season folders
+DATA_DIR = os.path.dirname(os.path.abspath(DB_PATH))
+STATUS_ICON = {"new": "🆕", "reopen": "♻️", "exists": "✅", "skip": "⏭️", "error": "⚠️"}
+
+
+class SeasonModal(discord.ui.Modal, title="Season folders"):
+    password = discord.ui.TextInput(label="Password", max_length=100)
+
+    async def on_error(self, interaction, error):
+        await report_error(interaction, error)
+
+    async def on_submit(self, interaction):
+        if self.password.value.strip() != SEASON_PASSWORD:
+            await interaction.response.send_message("Wrong password. Nothing was changed.", ephemeral=True)
+            return
+        await interaction.response.send_message("Reading the next season from the game…", ephemeral=True)
+        try:
+            plan = await season_plan(interaction.guild)
+        except season.GameError as e:
+            await interaction.edit_original_response(content=f"Stopped: {e}")
+            return
+        await interaction.edit_original_response(content=plan.render()[:1990],
+                                                 view=SeasonConfirm(plan) if plan.can_run else None)
+
+
+class SeasonPlan:
+    def __init__(self):
+        self.lines, self.folders, self.problems = [], [], []
+        self.target_season = None
+
+    @property
+    def can_run(self):
+        return not self.problems and any(f.action in ("new", "reopen") for f in self.folders)
+
+    def render(self):
+        out = list(self.lines)
+        for f in self.folders:
+            where = f" · in {f.forum.mention}" if f.forum else ""
+            note = f" · {f.problem}" if f.problem else ""
+            out.append(f"{STATUS_ICON.get(f.action, '•')} **{f.title}**{where}{note}")
+        if self.problems:
+            out += ["", "**Nothing can be created until these are fixed:**"] + [f"⚠️ {p}" for p in self.problems]
+        elif not any(f.action in ("new", "reopen") for f in self.folders):
+            out += ["", "All folders already exist. Nothing to do."]
+        else:
+            out += ["", "-# 🆕 new · ♻️ closed folder opened again · ✅ already open · ⏭️ skipped (season_names.json)",
+                    "Check the list against the game (e.g. ahriman.app), then press **Create folders**."]
+        return "\n".join(out)
+
+
+def find_forum(forums, boss: str, ov: dict):
+    if boss in ov["forums"]:
+        return next((f for f in forums if f.id == ov["forums"][boss]), None)
+    keys = season.forum_keywords(boss)
+    hits = [f for f in forums if any(k in season.norm(f.name) for k in keys)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def pick_tags(forum, f: "season.Folder") -> list:
+    """The boss/side-boss tag plus Mythic or Legendary, when the forum has them."""
+    tags = forum.available_tags
+    name = season.norm(f.name)
+    tier_word = "mythic" if f.tier.startswith("M") else "legendary"
+    chosen = [t for t in tags if season.norm(t.name) == name] or \
+             [t for t in tags if name and (name in season.norm(t.name) or season.norm(t.name) in name)][:1]
+    chosen += [t for t in tags if tier_word in season.norm(t.name)][:1]
+    return chosen[:5]
+
+
+async def season_plan(guild: discord.Guild) -> SeasonPlan:
+    """Reads the game config, finds which layout runs now from the open folders, and plans next season's."""
+    plan = SeasonPlan()
+    ov = season.load_overrides(os.path.join(DATA_DIR, "season_names.json"))
+    async with aiohttp.ClientSession() as http:
+        version = await season.config_version(http)
+        gb = (await season.game_config(http, version, os.path.join(DATA_DIR, "cache")))["guildBoss"]
+    layouts = season.layouts_from_config(gb)
+    rotation = gb["guildBossSeasonConfigRotation"]
+
+    forums = [f for f in guild.forums if f.category_id == META_CATEGORY_ID]
+    if not forums:
+        raise season.GameError(f"no forums found in category `{META_CATEGORY_ID}` (META_CATEGORY_ID in .env)")
+    forum_ids = {f.id for f in forums}
+    open_threads = [t for t in await guild.active_threads() if t.parent_id in forum_ids]
+    current, target, scores = season.find_current(layouts, rotation, season.open_folder_maps(t.name for t in open_threads))
+    if not current:
+        best = sorted(scores.items(), key=lambda x: -x[1])[:3]
+        raise season.GameError("can't tell which season layout runs now from the open folders "
+                               f"(best matches: {', '.join(f'{c} {n}/8' for c, n in best)}). "
+                               "Are this season's folders open?")
+    now_no, next_start = season.season_clock(gb.get("misc", {}), SEASON_SLOT_OFFSET)
+    plan.target_season = now_no + 1 if now_no else None
+    when = f", starts <t:{int(next_start)}:F>" if next_start else ""
+    plan.lines = [f"**Next season{f' S{plan.target_season}' if plan.target_season else ''}**{when}",
+                  f"-# Now: `{current}` ({scores[current]}/8 tiers match the open folders) → next: `{target}`",
+                  ""]
+
+    plan.folders = season.plan_folders(layouts[target], ov)
+    closed_cache: dict[int, dict] = {}
+    for f in plan.folders:
+        if f.action == "skip":
+            continue
+        if f.problem:
+            f.action = "error"
+            plan.problems.append(f"{f.title}: {f.problem}")
+            continue
+        f.forum = find_forum(forums, f.boss, ov)
+        if not f.forum:
+            f.action = "error"
+            f.problem = "forum not found"
+            plan.problems.append(f"{f.title}: no single forum matches **{f.boss}** "
+                                 "(set it under \"forums\" in season_names.json)")
+            continue
+        want = season.base_title(f.title)
+        same = [t for t in open_threads if t.parent_id == f.forum.id and season.base_title(t.name) == want]
+        if same:
+            f.action, f.thread = "exists", same[0]
+            continue
+        if f.forum.id not in closed_cache:  # every page of closed posts, so an old folder is never duplicated
+            closed = {}
+            try:
+                async for t in f.forum.archived_threads(limit=None):
+                    closed.setdefault(season.base_title(t.name), t)
+            except discord.Forbidden:
+                plan.problems.append(f"can't read the closed posts in {f.forum.mention} (Read Message History)")
+            closed_cache[f.forum.id] = closed
+        old = closed_cache[f.forum.id].get(want)
+        f.action, f.thread = ("reopen", old) if old else ("new", None)
+        f.tags = pick_tags(f.forum, f)
+    return plan
+
+
+async def run_season(plan: SeasonPlan, say) -> list[str]:
+    """Creates / reopens the planned folders (map image first, tags, locked) and links them to this bot."""
+    done = []
+    async with aiohttp.ClientSession() as http:
+        for f in plan.folders:
+            try:
+                if f.action == "new":
+                    img = await season.map_image(http, f.board)
+                    kw = {"applied_tags": f.tags} if f.tags else {}
+                    if img:
+                        res = await f.forum.create_thread(
+                            name=f.title, file=discord.File(io.BytesIO(img), filename=f"{f.board}_Visual.png"),
+                            allowed_mentions=NOMENTION, **kw)
+                    else:
+                        res = await f.forum.create_thread(name=f.title, content=f"**{f.title}**",
+                                                          allowed_mentions=NOMENTION, **kw)
+                        f.problem = "map image not found, made with text"
+                    f.thread = res.thread
+                    await f.thread.edit(locked=True)
+                elif f.action == "reopen":
+                    await f.thread.edit(archived=False, locked=True)
+                elif f.action != "exists":
+                    continue
+            except discord.HTTPException as e:
+                f.action, f.problem = "error", f"{type(e).__name__}: {e}"
+                done.append(f"⚠️ **{f.title}**: {f.problem}")
+                continue
+            if not bot.db.destination_by_thread(f.thread.id):  # into this bot's panel
+                did = bot.db.add_destination(f.thread.name, f.thread.parent_id,
+                                             ",".join(str(t.id) for t in f.thread.applied_tags), None, None)
+                bot.db.set_thread(did, f.thread.id)
+                if f.action != "new":  # old posts in a reopened/existing folder stay out of the list
+                    bot.db.update_destination(did, capture_from=discord.utils.time_snowflake(discord.utils.utcnow()))
+            done.append(f"{STATUS_ICON[f.action]} {f.thread.jump_url}" + (f" · {f.problem}" if f.problem else ""))
+            if f.action in ("new", "reopen"):
+                await say(len(done))
+    return done
+
+
+class SeasonConfirm(StaffView):
+    def __init__(self, plan: SeasonPlan):
+        super().__init__()
+        self.plan = plan
+
+    @discord.ui.button(label="Create folders", style=discord.ButtonStyle.success)
+    async def go(self, interaction, button):
+        await interaction.response.edit_message(content="Creating folders…", view=None)
+
+        async def say(n):
+            try:
+                await interaction.edit_original_response(content=f"Creating folders… {n}/{len(self.plan.folders)}")
+            except discord.HTTPException:
+                pass
+        done = await run_season(self.plan, say)
+        await bot.refresh_panel()
+        head = f"**Season folders{f' S{self.plan.target_season}' if self.plan.target_season else ''} done**"
+        lines = [head] + done + ["", "The Theory Librarian adds each folder's contents post within 15 min. "
+                                     "Old season: close its folders at the switch."]
+        buf = ""
+        for line in lines:
+            if len(buf) + len(line) + 1 > 1900:
+                await interaction.followup.send(buf, ephemeral=True)
+                buf = ""
+            buf += line + "\n"
+        if buf.strip():
+            await interaction.followup.send(buf, ephemeral=True)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        await interaction.response.edit_message(content="Cancelled. Nothing was changed.", view=None)
 
 
 # ---------------------------------------------------------------- copy a destination's items to another
@@ -1376,13 +1743,14 @@ async def insert_item(dest_id: int, data: dict, arch, pos: int | None) -> int:
 
 # ---------------------------------------------------------------- add run
 class RunModal(discord.ui.Modal, title="Run details"):
-    def __init__(self, callback, run: dict | None = None):
+    def __init__(self, callback, run: dict | None = None, preset_tier: str = ""):
         super().__init__()
         self._cb = callback
         g = lambda k: (run.get(k) or "") if run else ""
         TI = discord.ui.TextInput
         self.damage = TI(label="Damage", default=g("damage"), max_length=50)
-        self.tier = TI(label="Tier (letter + number, e.g. M3)", default=g("tier"), max_length=10)
+        self.tier = TI(label="Tier (letter + number, e.g. M3)", default=g("tier") or preset_tier or None,
+                       max_length=10)
         self.season = TI(label="Season (SXXX, e.g. S115)", default=g("season") or current_season(),
                          max_length=4)
         self.version = TI(label="Variant (optional)", default=g("version"), required=False, max_length=50)
@@ -1417,7 +1785,8 @@ class RunModal(discord.ui.Modal, title="Run details"):
 
 
 async def start_add(interaction, dest_id):
-    await interaction.response.send_modal(RunModal(partial(add_flow, dest_id)))
+    tier = tier_from_name(bot.db.destination(dest_id)["name"])  # 'M3 Lion 1' -> M3
+    await interaction.response.send_modal(RunModal(partial(add_flow, dest_id), preset_tier=tier))
 
 
 async def add_flow(dest_id, interaction, data):
@@ -1640,11 +2009,13 @@ async def note_media_flow(run_id, interaction, upload_msg):
 
 # ---------------------------------------------------------------- reorder (batch)
 async def show_reorder(interaction, dest_id):
+    await interaction.response.edit_message(content="Checking the thread…", view=None)
+    await check_quietly(dest_id)
     if len(bot.db.runs(dest_id)) < 2:
-        await interaction.response.edit_message(content="Need at least two items to reorder.", view=None)
+        await interaction.edit_original_response(content="Need at least two items to reorder.")
         return
     view = ReorderView(dest_id)
-    await interaction.response.edit_message(content=view.render(), view=view)
+    await interaction.edit_original_response(content=view.render(), view=view)
 
 
 class ReorderView(StaffView):
@@ -1742,11 +2113,19 @@ class ReorderView(StaffView):
 
 
 # ---------------------------------------------------------------- manage items
-async def show_runs(interaction, dest_id, page=0):
+async def show_runs(interaction, dest_id, page=0, check=True):
+    """The destination's items as they are in the thread right now: items whose message was deleted by hand
+    are dropped first (their archive copies stay until Clear all)."""
+    if check:
+        await interaction.response.edit_message(content="Checking the thread…", view=None)
+        await check_quietly(dest_id)
+        reply = interaction.edit_original_response
+    else:
+        reply = partial(interaction.response.edit_message)
     if not bot.db.runs(dest_id):
-        await interaction.response.edit_message(content="This destination has no items.", view=None)
+        await reply(content="This destination has no items.", view=None)
         return
-    await interaction.response.edit_message(content="Pick an item:", view=RunPicker(dest_id, page))
+    await reply(content="Pick an item:", view=RunPicker(dest_id, page))
 
 
 class RunPicker(StaffView):
@@ -1755,7 +2134,7 @@ class RunPicker(StaffView):
         self.dest_id, self.page = dest_id, page
         runs = bot.db.runs(dest_id)
         self.last = (len(runs) - 1) // 25
-        opts = [discord.SelectOption(label=f"#{r['position']} {item_label(r)}"[:100], value=str(r["id"]))
+        opts = [discord.SelectOption(label=item_label(r)[:100], value=str(r["id"]))
                 for r in runs[page * 25:(page + 1) * 25]]
         sel = discord.ui.Select(placeholder=f"Item (page {page + 1}/{self.last + 1})", options=opts)
         sel.callback = self.picked
@@ -1768,7 +2147,7 @@ class RunPicker(StaffView):
                 self.add_item(b)
 
     async def turn(self, delta, interaction):
-        await show_runs(interaction, self.dest_id, self.page + delta)
+        await show_runs(interaction, self.dest_id, self.page + delta, check=False)
 
     async def picked(self, interaction):
         rid = int(self.sel.values[0])

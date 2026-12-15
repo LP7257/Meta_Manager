@@ -25,3 +25,22 @@
 - `data/meta.db` on botin muisti. Varmuuskopioi se ja `.env`. Ne eivät kuulu GitHubiin (`.gitignore`).
 - `data/tmp/` on videoiden työkansio levyllä.
 - `install.sh` + `meta-bot.service` ovat vaihtoehto ilman Dockeria. Älä käytä molempia yhtä aikaa.
+- Botti ei koskaan ota haltuun muiden bottien viestejä (esim. Theory Librarianin sisällysluettelo ja `[↑ Contents]`-linkki).
+- Discordissa käsin poistettu run/note/viesti putoaa listalta itsestään; sen kopio jää arkistokanavaan, kunnes se tyhjennetään **Clear all** -napilla. Poistot kirjataan tauluun `removed_runs`.
+- Käynnistyessään botti tarkistaa kaikki ketjut (poistetut pois, offline-aikana tulleet viestit sisään), joten Sync- ja Republish-nappeja ei enää ole.
+
+## Season folders
+
+Paneelin **Season folders** -nappi (salasana `SEASON_PASSWORD`, oletus `admin1`) lukee seuraavan kauden kokoonpanon pelin omasta konfiguraatiosta ja näyttää esikatselun; kansiot tehdään vasta **Create folders** -napista. Aja kauden viimeisinä päivinä, kun nykyisen kauden kansiot ovat vielä auki (niistä botti päättelee, mikä kausi on menossa).
+
+- `.env`: `TACTICUS_USER_ID` (minkä tahansa tilin user id) ja `TACTICUS_INSTALL_ID` (mikä tahansa UUID, esim. `python3 -c "import uuid; print(uuid.uuid4())"`). Client secretiä ei tarvita.
+- Jos esikatselu valittaa tuntemattomasta bossista tai foorumista, lisää `data/season_names.json`:
+  ```json
+  {"units": {"GuildBoss2Boss1TyranTervigon": "Tervigon"},
+   "forums": {"Tervigon": 123456789012345678},
+   "skip": ["L4 Thad"]}
+  ```
+  `skip` = kansiot, joita ei koskaan tehdä (tier + nimi). Muutos tulee voimaan heti, ei uudelleenkäynnistystä.
+- Pelin konfiguraatio tallennetaan `data/cache/`-kansioon (vain uusin versio).
+- Vanhan kauden kansioiden sulkeminen ja Epic-postit tehdään vielä käsin.
+
