@@ -826,7 +826,7 @@ INFO_SECTIONS = [
 
     "## Season folders\n"
     "**Season folders** (password) reads the next season from the game itself (no game install needed) and "
-    "shows the folders it would make: L1–L3 the boss, L4–M3 the boss and both side bosses, each with its "
+    "shows the folders it would make: L4–M3, the boss and both side bosses, each with its "
     "own map number (`M3 Lion 1`, `M3 Forcas 3`). Nothing happens until you press **Create folders**. New "
     "folders get the map image, the boss and tier tags and are locked; a closed folder with the same name "
     "is opened again instead. All of them are linked here. Run it in the last days of a season.",
@@ -1471,6 +1471,8 @@ class SeasonPlan:
         out = list(self.lines)
         for f in self.folders:
             where = f" · in {f.forum.mention}" if f.forum else ""
+            if f.tags:
+                where += " · " + ", ".join(t.name for t in f.tags)
             note = f" · {f.problem}" if f.problem else ""
             out.append(f"{STATUS_ICON.get(f.action, '•')} **{f.title}**{where}{note}")
         if self.problems:
@@ -1486,20 +1488,31 @@ class SeasonPlan:
 def find_forum(forums, boss: str, ov: dict):
     if boss in ov["forums"]:
         return next((f for f in forums if f.id == ov["forums"][boss]), None)
-    keys = season.forum_keywords(boss)
-    hits = [f for f in forums if any(k in season.norm(f.name) for k in keys)]
-    return hits[0] if len(hits) == 1 else None
+    for k in season.forum_keywords(boss):  # first keyword that matches; the closest name wins
+        hits = [f for f in forums if k in season.norm(f.name)]
+        if hits:
+            exact = [f for f in hits if season.norm(f.name) == k]
+            return (exact or sorted(hits, key=lambda f: len(f.name)))[0]
+    return None
 
 
-def pick_tags(forum, f: "season.Folder") -> list:
-    """The boss/side-boss tag plus Mythic or Legendary, when the forum has them."""
+def pick_tags(forum, f: "season.Folder") -> tuple[list, list]:
+    """(tags, missing): the folder's boss tag (side-boss folders: the side boss's own tag, else the main boss's)
+    plus Mythic for M folders / Legendary for L folders, when the forum has them."""
     tags = forum.available_tags
-    name = season.norm(f.name)
-    tier_word = "mythic" if f.tier.startswith("M") else "legendary"
-    chosen = [t for t in tags if season.norm(t.name) == name] or \
-             [t for t in tags if name and (name in season.norm(t.name) or season.norm(t.name) in name)][:1]
-    chosen += [t for t in tags if tier_word in season.norm(t.name)][:1]
-    return chosen[:5]
+
+    def find(name):
+        n = season.norm(name)
+        return ([t for t in tags if season.norm(t.name) == n] or
+                [t for t in tags if n and (n in season.norm(t.name) or season.norm(t.name) in n)])[:1]
+    chosen, missing = find(f.name) or find(f.boss), []
+    if not chosen:
+        missing.append(f"{f.name} tag")
+    tier_word = "Mythic" if f.tier.startswith("M") else "Legendary"
+    tier_tag = [t for t in tags if tier_word.lower() in season.norm(t.name)][:1]
+    if not tier_tag:
+        missing.append(f"{tier_word} tag")
+    return (chosen + tier_tag)[:5], missing
 
 
 async def season_plan(guild: discord.Guild) -> SeasonPlan:
@@ -1512,12 +1525,13 @@ async def season_plan(guild: discord.Guild) -> SeasonPlan:
     layouts = season.layouts_from_config(gb)
     rotation = gb["guildBossSeasonConfigRotation"]
 
-    forums = [f for f in guild.forums if f.category_id == META_CATEGORY_ID]
+    forums = [f for f in guild.forums if f.category_id == META_CATEGORY_ID] or list(guild.forums)
     if not forums:
-        raise season.GameError(f"no forums found in category `{META_CATEGORY_ID}` (META_CATEGORY_ID in .env)")
+        raise season.GameError("the bot can't see any forum channels")
     forum_ids = {f.id for f in forums}
     open_threads = [t for t in await guild.active_threads() if t.parent_id in forum_ids]
-    current, target, scores = season.find_current(layouts, rotation, season.open_folder_maps(t.name for t in open_threads))
+    current, target, scores = season.find_current(layouts, rotation,
+                                                  season.open_folder_keys(t.name for t in open_threads), ov)
     if not current:
         best = sorted(scores.items(), key=lambda x: -x[1])[:3]
         raise season.GameError("can't tell which season layout runs now from the open folders "
@@ -1561,7 +1575,9 @@ async def season_plan(guild: discord.Guild) -> SeasonPlan:
             closed_cache[f.forum.id] = closed
         old = closed_cache[f.forum.id].get(want)
         f.action, f.thread = ("reopen", old) if old else ("new", None)
-        f.tags = pick_tags(f.forum, f)
+        f.tags, missing = pick_tags(f.forum, f)
+        if missing:
+            f.problem = "no " + " / ".join(missing) + " in the forum (made without it)"
     return plan
 
 

@@ -26,8 +26,9 @@ GAME_API = "https://api-live.loki.snowprintstudios.com/player/player2"
 CONFIG_URL = "https://cdn.loki.snowprintstudios.com/config/global/GlobalConfig.{}.json"
 MAP_URL = "https://cdn.ezekiel.snowprintstudios.com/{}_Visual.png"
 TIER_LEGENDARY, TIER_MYTHIC, SETS_PER_TIER = 4, 5, 5
-FOLDER_POSITIONS = range(1, 9)  # L1..L5, M1..M3
+FOLDER_POSITIONS = range(1, 9)  # L1..L5, M1..M3: used to recognise the running season
 SIDE_FROM = 4                   # L4 and up also get a folder per side boss
+FIRST_TIER = os.getenv("SEASON_FIRST_TIER", "L4").upper()  # folders are made from this tier up
 MIN_MATCH = 4                   # tiers that must match the open folders before a layout counts as "now"
 FOLDER_TITLE = re.compile(r"^([LM][1-5])\s+(.+?)\s+(\d+)(?:\s*-\s*(.+))?$", re.I)
 
@@ -44,7 +45,7 @@ BOSSES = [
     ("Magnus", ("magnus",), ("magnus",)),
     ("Szarekh", ("szarekh",), ("szarekh",)),
     ("Riptide", ("riptide",), ("riptide",)),
-    ("Screamer", ("screamer",), ("screamer",)),
+    ("Screamer", ("screamer",), ("screamerkiller", "screamer")),
     ("Tervigon", ("tervigon",), ("tervigon",)),
     ("Hive Tyrant", ("hivetyrant", "tyrant"), ("hivetyrant", "tyrant")),
 ]
@@ -129,28 +130,38 @@ def layouts_from_config(gb: dict) -> dict:
 
 
 def season_clock(misc: dict, slot_offset: int, now: float | None = None):
-    """(current season number, next season's start as epoch seconds). Seasons sit in fixed slots counted from
-    firstSeasonStart; slot_offset ties our numbers to the slots (S110 = slot 119, so 9). None if unknown."""
+    """(running season number, next season's start as epoch seconds). Seasons sit in fixed slots counted from
+    firstSeasonStart and start bufferAfterSeasonEnd into their slot; slot_offset ties our numbers to the slots
+    (S110 = slot 119, so 9). In the break between two seasons the one that just ended still counts as running,
+    so 'next' is the one about to start. None if unknown."""
     try:
         first, dur = misc["firstSeasonStart"] / 1000, misc["seasonDuration"]
-        k = int(((now or time.time()) - first) // dur)
-        return k - slot_offset, first + (k + 1) * dur + misc.get("bufferAfterSeasonEnd", 0)
+        buf = misc.get("bufferAfterSeasonEnd", 0)
+        now = now or time.time()
+        k = int((now - first) // dur)
+        if now < first + k * dur + buf:  # slot k has begun but its season hasn't started yet
+            k -= 1
+        return k - slot_offset, first + (k + 1) * dur + buf
     except (KeyError, TypeError, ZeroDivisionError):
         return None, None
 
 
-def slot_maps(slot: dict) -> set:
-    return {x for x in [slot.get("map")] + [s["map"] for s in slot.get("sides", [])] if x}
+def slot_keys(slot: dict, ov: dict) -> set:
+    """{(name, map)} of a slot's boss and side bosses, names normalised."""
+    keys = {(norm(boss_name(slot.get("boss_unit", ""), ov) or ""), slot.get("map"))}
+    keys |= {(norm(side_name(s["unit"], ov) or ""), s["map"]) for s in slot.get("sides", [])}
+    return {k for k in keys if k[0] and k[1]}
 
 
-def find_current(layouts: dict, rotation: list, open_folders: set):
-    """Which layout runs now, from the open folders {(tier, map)}. Returns (current id, next id, scores).
+def find_current(layouts: dict, rotation: list, open_folders: set, ov: dict):
+    """Which layout runs now, from the open folders {(tier, name, map)}: a tier counts when a folder with the
+    same tier, boss (or side boss) and map number is open. Returns (current id, next id, scores).
     If two layouts in a row both match (next season's folders already exist), the earlier one is 'now'."""
     scores = {}
     for cid in rotation:
         slots = layouts.get(cid, {})
-        scores[cid] = sum(1 for p in FOLDER_POSITIONS
-                          if p in slots and any((tier_label(p), m) in open_folders for m in slot_maps(slots[p])))
+        scores[cid] = sum(1 for p in FOLDER_POSITIONS if p in slots and any(
+            (tier_label(p), n, m) in open_folders for n, m in slot_keys(slots[p], ov)))
     good = [cid for cid in rotation if scores[cid] >= MIN_MATCH]
     if not good:
         return None, None, scores
@@ -215,10 +226,17 @@ class Folder:
     thread: object = None
 
 
+def tier_position(tier: str) -> int:
+    return int(tier[1:]) + (5 if tier[0] == "M" else 0)
+
+
 def plan_folders(slots: dict, ov: dict) -> list[Folder]:
-    """Folders for a season: L1-L3 the boss only, L4-M3 the boss plus each side boss (its own map number)."""
+    """Folders for a season from FIRST_TIER up (default L4): the boss plus each side boss (its own map number);
+    L1-L3, if included, get the boss only."""
     out = []
     for p in FOLDER_POSITIONS:
+        if p < tier_position(FIRST_TIER):
+            continue
         slot = slots.get(p)
         tier = tier_label(p)
         if not slot:
@@ -247,14 +265,14 @@ def plan_folders(slots: dict, ov: dict) -> list[Folder]:
     return out
 
 
-def open_folder_maps(titles) -> set:
-    """{(tier, map)} from thread titles like 'M1 Cawl 3' or 'M2 Avatar 4 - Lav' (theory posts left out)."""
+def open_folder_keys(titles) -> set:
+    """{(tier, name, map)} from thread titles like 'M1 Cawl 3' or 'M2 Avatar 4 - Lav' (theory posts left out)."""
     out = set()
     for t in titles:
         t = t.strip()
         m = FOLDER_TITLE.match(t)
         if m and not t.lower().endswith("theory"):
-            out.add((m.group(1).upper(), int(m.group(3))))
+            out.add((m.group(1).upper(), norm(m.group(2)), int(m.group(3))))
     return out
 
 

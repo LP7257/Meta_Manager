@@ -42,5 +42,6 @@ Paneelin **Season folders** -nappi (salasana `SEASON_PASSWORD`, oletus `admin1`)
   ```
   `skip` = kansiot, joita ei koskaan tehdä (tier + nimi). Muutos tulee voimaan heti, ei uudelleenkäynnistystä.
 - Pelin konfiguraatio tallennetaan `data/cache/`-kansioon (vain uusin versio).
+- Kansiot tehdään L4:stä ylöspäin (`SEASON_FIRST_TIER=L4` .env:ssä; L1 ottaa mukaan kaikki). Tagit: bossin tai sivubossin tagi (jos sivubossilla ei ole omaa, pääbossin) + Mythic M-kansioille / Legendary L-kansioille.
 - Vanhan kauden kansioiden sulkeminen ja Epic-postit tehdään vielä käsin.
 
