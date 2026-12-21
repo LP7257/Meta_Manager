@@ -33,6 +33,18 @@ CREATE TABLE IF NOT EXISTS pending_delete(
   channel_id INTEGER NOT NULL, message_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS folders(
+  thread_id INTEGER PRIMARY KEY, title TEXT NOT NULL, tier TEXT NOT NULL,
+  sections INTEGER NOT NULL DEFAULT 0, contents_id INTEGER, bottom_id INTEGER, updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS folder_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, folder_id INTEGER NOT NULL, ord INTEGER NOT NULL,
+  damage TEXT NOT NULL DEFAULT '', tier TEXT NOT NULL DEFAULT '', team TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '', season TEXT NOT NULL DEFAULT '',
+  thread_id INTEGER NOT NULL, msg_id INTEGER NOT NULL, src_id INTEGER,
+  backup INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS ix_folder_runs ON folder_runs(folder_id, ord);
+CREATE TABLE IF NOT EXISTS seasons(
+  season INTEGER PRIMARY KEY, config_id TEXT NOT NULL, dividers_done INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS removed_runs(
   run_id INTEGER, destination_id INTEGER, kind TEXT, label TEXT,
   archive_channel_id INTEGER, archive_message_id INTEGER, reason TEXT, removed_at INTEGER);
@@ -236,3 +248,76 @@ class DB:
 
     def clear_delete(self, ch, mid):
         self._do("DELETE FROM pending_delete WHERE channel_id=? AND message_id=?", ch, mid)
+
+    # ------------------------------------------------------------ meta folder contents (folders.py)
+    def folder(self, thread_id):
+        """The Librarian-style state of a folder: {folder, tier, sections, contents, bottom, runs[]}, or None.
+        Each run: {damage, tier, team, label, season, thread, msg, src, backup, auto}."""
+        f = self._one("SELECT * FROM folders WHERE thread_id=?", thread_id)
+        if not f:
+            return None
+        runs = [{"damage": r["damage"], "tier": r["tier"], "team": r["team"], "label": r["label"],
+                 "season": r["season"], "thread": r["thread_id"], "msg": r["msg_id"], "src": r["src_id"],
+                 "backup": bool(r["backup"]), "auto": bool(r["auto"])}
+                for r in self._all("SELECT * FROM folder_runs WHERE folder_id=? ORDER BY ord", thread_id)]
+        return {"folder": f["title"], "tier": f["tier"], "sections": bool(f["sections"]),
+                "contents": f["contents_id"], "bottom": f["bottom_id"], "runs": runs}
+
+    def save_folder(self, thread_id, f):
+        with self.c:
+            self.c.execute(
+                "INSERT INTO folders(thread_id,title,tier,sections,contents_id,bottom_id,updated_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title, "
+                "tier=excluded.tier, sections=excluded.sections, contents_id=excluded.contents_id, "
+                "bottom_id=excluded.bottom_id, updated_at=excluded.updated_at",
+                (thread_id, f["folder"], f["tier"], int(bool(f.get("sections"))), f.get("contents"),
+                 f.get("bottom"), int(time.time())))
+            self.c.execute("DELETE FROM folder_runs WHERE folder_id=?", (thread_id,))
+            self.c.executemany(
+                "INSERT INTO folder_runs(folder_id,ord,damage,tier,team,label,season,thread_id,msg_id,src_id,"
+                "backup,auto) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                [(thread_id, i, r.get("damage") or "", r.get("tier") or "", r.get("team") or "",
+                  r.get("label") or "", r.get("season") or "", int(r["thread"]), int(r["msg"]),
+                  int(r["src"]) if r.get("src") else None, int(bool(r.get("backup"))), int(bool(r.get("auto"))))
+                 for i, r in enumerate(f["runs"])])
+
+    def forget_folder(self, thread_id):
+        with self.c:
+            self.c.execute("DELETE FROM folder_runs WHERE folder_id=?", (thread_id,))
+            self.c.execute("DELETE FROM folders WHERE thread_id=?", (thread_id,))
+
+    def folder_ids(self):
+        return [r["thread_id"] for r in self._all("SELECT thread_id FROM folders")]
+
+    def import_folders_json(self, data: dict) -> int:
+        """Seeds the folder state from the Theory Librarian's folders.json ({thread id: {...}})."""
+        n = 0
+        for th, f in data.items():
+            if not f.get("folder") or not f.get("tier"):
+                continue
+            self.save_folder(int(th), {"folder": f["folder"], "tier": f["tier"], "sections": f.get("sections"),
+                                       "contents": int(f["contents"]) if f.get("contents") else None,
+                                       "bottom": int(f["bottom"]) if f.get("bottom") else None,
+                                       "runs": f.get("runs", [])})
+            n += 1
+        return n
+
+    # ------------------------------------------------------------ seasons (line-up record for dividers)
+    def season_config(self, season):
+        r = self._one("SELECT config_id FROM seasons WHERE season=?", season)
+        return r["config_id"] if r else None
+
+    def latest_season_row(self):
+        return self._one("SELECT * FROM seasons ORDER BY season DESC LIMIT 1")
+
+    def set_season(self, season, config_id):
+        self._do("INSERT INTO seasons(season,config_id) VALUES(?,?) "
+                 "ON CONFLICT(season) DO UPDATE SET config_id=excluded.config_id", season, config_id)
+
+    def dividers_done(self, season):
+        r = self._one("SELECT dividers_done FROM seasons WHERE season=?", season)
+        return bool(r and r["dividers_done"])
+
+    def mark_dividers_done(self, season):
+        self._do("UPDATE seasons SET dividers_done=1 WHERE season=?", season)
+

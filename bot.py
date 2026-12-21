@@ -2,20 +2,24 @@
 import asyncio
 import datetime as dt
 import io
+import json
 import logging
 import os
 import re
+import time
 from zoneinfo import ZoneInfo
 from functools import partial
 
 import aiohttp
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from db import DB, name_key
 import media
 import season
+import folders
+import season_index as sx
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -23,7 +27,8 @@ log = logging.getLogger("metabot")
 logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.environ["DISCORD_TOKEN"]
-GUILD = discord.Object(int(os.environ["GUILD_ID"]))
+GUILD_ID = int(os.environ["GUILD_ID"])
+GUILD = discord.Object(GUILD_ID)
 ADMIN_CHANNEL_ID = int(os.environ["ADMIN_CHANNEL_ID"])
 ARCHIVE_CHANNEL_ID = int(os.environ["ARCHIVE_CHANNEL_ID"])
 
@@ -37,6 +42,13 @@ CLEAR_PASSWORD = os.getenv("CLEAR_PASSWORD", "admin")
 SEASON_PASSWORD = os.getenv("SEASON_PASSWORD", "admin1")
 META_CATEGORY_ID = int(os.getenv("META_CATEGORY_ID", "1464592412344320186"))  # "GR Meta & Theory"
 SEASON_SLOT_OFFSET = int(os.getenv("SEASON_SLOT_OFFSET", "9"))  # game season slot = our season number + 9
+# The Theory Librarian's jobs (contents posts every 15 min, dividers at season end). Turn on with 1 only once
+# the Librarian's own timers are stopped, or the two bots fight over the same messages.
+LIBRARIAN_JOBS = os.getenv("LIBRARIAN_JOBS", "0") == "1"
+SEASON_ANCHOR = os.getenv("SEASON_ANCHOR", "115:guild_boss_season_config_1")  # a known season = game layout
+LIVE_POSITIONS = range(4, 9)          # L4..M3: the tiers on the index, with dividers
+SEASON_INDEX_CHANNEL_ID = int(os.getenv("SEASON_INDEX_CHANNEL_ID", "1555161277418971136"))
+ROLLOVER_DELAY_H = 2                  # dividers this long after a season ends
 ACCENT = discord.Colour.from_rgb(124, 92, 255)
 INFO_IMAGE = os.path.join(BASE_DIR, "assets", "info.png")
 DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "meta.db")
@@ -287,7 +299,7 @@ class MetaBot(commands.Bot):
         await self.tree.sync(guild=GUILD)
 
     async def on_ready(self):
-        log.info("Logged in: %s | Meta bot v8 | admin=%s archive=%s", self.user, ADMIN_CHANNEL_ID,
+        log.info("Logged in: %s | Meta bot v9 | admin=%s archive=%s", self.user, ADMIN_CHANNEL_ID,
                  ARCHIVE_CHANNEL_ID)
         if not os.path.exists(INFO_IMAGE):
             log.warning("assets/info.png not found: the /info message will have no image")
@@ -315,6 +327,14 @@ class MetaBot(commands.Bot):
             except Exception:
                 log.exception("Startup check failed (destination %s)", d["id"])
         await self.refresh_panel()
+        import_librarian_state()
+        if LIBRARIAN_JOBS:
+            for loop in (contents_loop, season_loop):
+                if not loop.is_running():
+                    loop.start()
+            log.info("Librarian jobs on: contents every 15 min, season check hourly")
+        else:
+            log.info("Librarian jobs off (LIBRARIAN_JOBS=1 turns them on)")
 
     async def on_message(self, message: discord.Message):
         """Posts that other people add to a managed thread (a forward, a screenshot, a comment) are taken
@@ -560,6 +580,7 @@ NEEDED = {
     "manage_messages": "Manage Messages",
     "attach_files": "Attach Files",
     "embed_links": "Embed Links",
+    "pin_messages": "Pin Messages",
 }
 NEEDED_BY_KIND = {
     "admin": ("view_channel", "read_message_history", "send_messages", "manage_messages", "attach_files",
@@ -830,6 +851,15 @@ INFO_SECTIONS = [
     "own map number (`M3 Lion 1`, `M3 Forcas 3`). Nothing happens until you press **Create folders**. New "
     "folders get the map image, the boss and tier tags and are locked; a closed folder with the same name "
     "is opened again instead. All of them are linked here. Run it in the last days of a season.",
+
+    "## Contents posts, season index and dividers\n"
+    "Every 15 min the bot keeps a pinned **contents post** in every open meta folder (`Runs` / `Other tiers`, "
+    "each line `damage tier variant season` linking the video) and an `↑ Contents` link at the bottom, and "
+    "locks the folder. Every hour it keeps this season's message in **#season-index** up to date (a card per "
+    "L4–M3 tier with the theory posts and `↳ Meta` folder links) and opens again the season's theory posts "
+    "and folders that Discord closed for inactivity. When a season ends it pins `# ↑ S115 M3 Map 1` in the "
+    "theory posts of that season's bosses and posts the next season's index. These were the Theory "
+    "Librarian's jobs; they run when `LIBRARIAN_JOBS=1`.",
 
     "## Good to know\n"
     "• **Clear all** (password) is for a new season: the bot forgets every thread and the archive and "
@@ -1461,7 +1491,7 @@ class SeasonModal(discord.ui.Modal, title="Season folders"):
 class SeasonPlan:
     def __init__(self):
         self.lines, self.folders, self.problems = [], [], []
-        self.target_season = None
+        self.target_season = self.target_config = None
 
     @property
     def can_run(self):
@@ -1532,13 +1562,18 @@ async def season_plan(guild: discord.Guild) -> SeasonPlan:
     open_threads = [t for t in await guild.active_threads() if t.parent_id in forum_ids]
     current, target, scores = season.find_current(layouts, rotation,
                                                   season.open_folder_keys(t.name for t in open_threads), ov)
+    now_no, next_start = season.season_clock(gb.get("misc", {}), SEASON_SLOT_OFFSET)
+    known = ensure_seasons(rotation, now_no)
+    if known:  # the season record (kept by the hourly check) wins over guessing from the open folders
+        current, target = known, season.next_config(rotation, known)
+        scores.setdefault(current, 0)
     if not current:
         best = sorted(scores.items(), key=lambda x: -x[1])[:3]
         raise season.GameError("can't tell which season layout runs now from the open folders "
                                f"(best matches: {', '.join(f'{c} {n}/8' for c, n in best)}). "
                                "Are this season's folders open?")
-    now_no, next_start = season.season_clock(gb.get("misc", {}), SEASON_SLOT_OFFSET)
     plan.target_season = now_no + 1 if now_no else None
+    plan.target_config = target
     when = f", starts <t:{int(next_start)}:F>" if next_start else ""
     plan.lines = [f"**Next season{f' S{plan.target_season}' if plan.target_season else ''}**{when}",
                   f"-# Now: `{current}` ({scores[current]}/8 tiers match the open folders) → next: `{target}`",
@@ -1617,6 +1652,13 @@ async def run_season(plan: SeasonPlan, say) -> list[str]:
             done.append(f"{STATUS_ICON[f.action]} {f.thread.jump_url}" + (f" · {f.problem}" if f.problem else ""))
             if f.action in ("new", "reopen"):
                 await say(len(done))
+            if f.action == "new" and LIBRARIAN_JOBS:  # contents post right under the map image
+                try:
+                    await update_folder(f.thread, folders.is_folder_title(f.thread.name))
+                except Exception:
+                    log.exception("Contents post for %s failed", f.thread.name)
+    if plan.target_season and plan.target_config:
+        bot.db.set_season(plan.target_season, plan.target_config)
     return done
 
 
@@ -1651,6 +1693,547 @@ class SeasonConfirm(StaffView):
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
         await interaction.response.edit_message(content="Cancelled. Nothing was changed.", view=None)
+
+
+# ---------------------------------------------------------------- Librarian jobs: contents posts, dividers
+class LibrarianActive(Exception):
+    """The Theory Librarian is still posting in the folders: stop, or the two bots fight."""
+
+
+_warned = {"librarian": 0.0}
+
+
+def meta_forums(guild):
+    return [f for f in guild.forums if f.category_id == META_CATEGORY_ID]
+
+
+def import_librarian_state():
+    """data/folders.json (the Librarian's state) is read once into the database, then renamed."""
+    path = os.path.join(DATA_DIR, "folders.json")
+    if not os.path.exists(path):
+        return
+    if bot.db.folder_ids():
+        log.warning("folders.json not imported: the database already has folder state")
+        return
+    with open(path, encoding="utf-8") as fh:
+        n = bot.db.import_folders_json(json.load(fh))
+    os.replace(path, path + ".imported")
+    log.info("Imported %d folders from the Librarian's folders.json", n)
+
+
+async def admin_note(text: str):
+    try:
+        await (await bot.channel(ADMIN_CHANNEL_ID)).send(text, allowed_mentions=NOMENTION)
+    except discord.HTTPException:
+        log.exception("Could not post to the admin channel")
+
+
+async def message_alive(thread_id: int, msg_id: int) -> bool:
+    """Only a 404 counts as deleted: a message the bot can't read is kept."""
+    try:
+        await bot.get_partial_messageable(int(thread_id)).fetch_message(int(msg_id))
+        return True
+    except discord.NotFound:
+        return False
+    except discord.HTTPException:
+        return True
+
+
+async def update_folder(t: discord.Thread, title) -> list[str]:
+    """One folder: lock it, list its runs, keep the pinned contents post and the bottom '↑ Contents' link up to
+    date (the Librarian's folders job). Runs this bot published itself take damage / tier / season / variant
+    straight from its database. Returns what changed."""
+    me, changes = bot.user.id, []
+    now = discord.utils.utcnow()
+    msgs = [m async for m in t.history(limit=None, oldest_first=True)]
+    for m in msgs:  # the Librarian is still running here: let it be until its timers are stopped
+        if (m.author.bot and m.author.id != me and (now - m.created_at).total_seconds() < 40 * 60
+                and ((m.content or "").startswith(folders.BOTTOM_PREFIX) or folders.is_contents_text(m.content))):
+            raise LibrarianActive(t.name)
+    if not t.locked:  # meta folders are officers only
+        await t.edit(locked=True)
+        changes.append("locked")
+    f = bot.db.folder(t.id) or {"folder": t.name, "tier": title.group(1), "sections": False,
+                                "contents": None, "bottom": None, "runs": []}
+    f["folder"], f["tier"] = t.name, title.group(1)
+    present = {m.id: m for m in msgs}
+
+    # the Librarian's contents posts and links go; this bot posts its own (a bot can only edit its own)
+    for m in msgs:
+        if m.author.bot and m.author.id != me and (
+                folders.is_contents_text(m.content) or (m.content or "").startswith(folders.BOTTOM_PREFIX)):
+            try:
+                await m.delete()
+                changes.append("removed the Librarian's " + ("link" if m.content.startswith("[") else "contents post"))
+            except discord.HTTPException:
+                pass
+            present.pop(m.id, None)
+            if m.id == f.get("contents"):
+                f["contents"] = None
+            if m.id == f.get("bottom"):
+                f["bottom"] = None
+
+    def from_db(r, m_id):
+        mm = bot.db.run_by_post(m_id)
+        if mm and mm["kind"] == "run":
+            r.update(damage=mm["damage"], tier=mm["tier"] or f["tier"], season=mm["season"] or "",
+                     label=mm["version"] or "")
+        return r
+
+    # deleted runs drop off; a deleted run's first backup becomes the run
+    kept, orphaned = [], False
+    for r in f["runs"]:
+        alive = (int(r["msg"]) in present) if int(r["thread"]) == t.id else await message_alive(r["thread"], r["msg"])
+        if not alive:
+            changes.append(f"removed deleted {'backup' if r.get('backup') else 'run'}: {r.get('damage')} {r.get('label')}".strip())
+            orphaned = orphaned or not r.get("backup")
+            continue
+        if r.get("backup") and orphaned:
+            r = {**r, "backup": False}
+        orphaned = False if not r.get("backup") else orphaned
+        if int(r["thread"]) == t.id:
+            r = from_db(r, int(r["msg"]))  # edits made in Manage show up
+        kept.append(r)
+    f["runs"] = kept
+
+    ids = {int(r["msg"]) for r in f["runs"]}
+    by_src = {int(r["src"]): r for r in f["runs"] if r.get("src")}
+    for m in present.values():
+        if m.id == t.id or m.type not in USER_MESSAGE_TYPES or m.id in ids:
+            continue
+        if m.id in (f.get("contents"), f.get("bottom")) or (
+                m.author.id == me and (folders.is_contents_text(m.content) or m.content.startswith(folders.BOTTOM_PREFIX))):
+            continue
+        run = folders.message_run(m)
+        if not run:
+            continue
+        if run["src"] and run["src"] in by_src:  # a forward of a listed run: its line now points here
+            r = by_src[run["src"]]
+            if int(r["thread"]) != t.id:
+                r["thread"], r["msg"] = t.id, m.id
+                changes.append(f"moved into folder: {r['damage']} {r['label']}".strip())
+            continue
+        damage, tier, season_, label = folders.parse_caption(run["text"])
+        r = from_db({"damage": damage, "tier": tier or f["tier"], "team": "", "label": label, "season": season_,
+                     "thread": t.id, "msg": m.id, "src": run["src"], "auto": True, "backup": False}, m.id)
+        if not r["damage"] and f["runs"]:
+            r["backup"] = True
+        f["runs"].append(r)
+        ids.add(m.id)
+        changes.append(f"new {'backup' if r['backup'] else 'run'}: {r['damage']} {r['label']}".strip())
+
+    # the contents post: adopt our own if the record is missing, else post one and pin it
+    body = folders.contents_body(t.guild.id, t.id, f)
+    current = present.get(f["contents"]) if f.get("contents") else None
+    if not current:
+        current = next((m for m in present.values() if m.author.id == me and folders.is_contents_text(m.content)), None)
+    fresh = False
+    if not current:
+        msg = await t.send(body, allowed_mentions=NOMENTION)
+        try:
+            await msg.pin()
+        except discord.HTTPException as e:
+            changes.append(f"contents post not pinned ({e.status})")
+        f["contents"], fresh = msg.id, True
+        changes.append("contents post created")
+    else:
+        f["contents"] = current.id
+        if current.content != body:
+            await current.edit(content=body, allowed_mentions=NOMENTION)
+            changes.append("contents post updated")
+
+    # the bottom link: posted again whenever anything newer has arrived
+    bottom = present.get(f["bottom"]) if f.get("bottom") else None
+    newest = max([m.id for m in present.values() if m.id != f.get("bottom")] + [0])
+    if fresh or not bottom or bottom.id < newest:
+        if bottom:
+            try:
+                await bottom.delete()
+            except discord.HTTPException:
+                pass
+        link = f"https://discord.com/channels/{t.guild.id}/{t.id}/{f['contents']}"
+        f["bottom"] = (await t.send(f"{folders.BOTTOM_PREFIX}({link})", allowed_mentions=NOMENTION)).id
+        changes.append("bottom link moved to the end")
+    bot.db.save_folder(t.id, f)
+    return changes
+
+
+@tasks.loop(minutes=15)
+async def contents_loop():
+    """Every 15 min: every open meta folder in the boss forums. Closed folders are left alone (posting would
+    reopen them)."""
+    guild = bot.get_guild(GUILD_ID)
+    if not guild:
+        return
+    forum_ids = {f.id for f in meta_forums(guild)}
+    threads = sorted((t for t in await guild.active_threads() if t.parent_id in forum_ids), key=lambda t: t.id)
+    for t in threads:
+        title = folders.is_folder_title(t.name)
+        if not title:
+            continue
+        try:
+            changes = await update_folder(t, title)
+            if changes:
+                log.info("Contents %s: %s", t.name, "; ".join(changes))
+        except LibrarianActive:
+            if time.time() - _warned["librarian"] > 6 * 3600:
+                _warned["librarian"] = time.time()
+                await admin_note("⚠️ The Theory Librarian is still updating the meta folders, so this bot leaves "
+                                 "the contents posts alone. Ask Tani to stop its timers; this bot takes over "
+                                 "about 40 min after the Librarian's last post.")
+            log.warning("Librarian still active (%s): contents cycle skipped", t.name)
+            return
+        except discord.HTTPException as e:
+            log.warning("Contents %s failed: %s", t.name, e)
+        except Exception:
+            log.exception("Contents %s failed", t.name)
+
+
+@contents_loop.before_loop
+async def _contents_wait():
+    await bot.wait_until_ready()
+    await asyncio.sleep(60)
+
+
+def ensure_seasons(rotation: list, running: int | None) -> str | None:
+    """Keeps the record of which game layout each season used, from SEASON_ANCHOR onwards: season N+1 is the
+    layout after season N's in the game's rotation (only the next one is reliable, so one step at a time as
+    seasons pass). Returns the running season's layout, or None if unknown."""
+    if running is None:
+        return None
+    if not bot.db.latest_season_row():
+        try:
+            n, cid = SEASON_ANCHOR.split(":", 1)
+            bot.db.set_season(int(n), cid.strip())
+            for old in range(int(n) - 3, int(n)):  # dividers before the anchor were the Librarian's
+                bot.db.set_season(old, "?")
+                bot.db.mark_dividers_done(old)
+        except ValueError:
+            log.warning("SEASON_ANCHOR should look like 115:guild_boss_season_config_1")
+            return None
+    last = bot.db.latest_season_row()
+    while last["season"] < running:
+        nxt = season.next_config(rotation, last["config_id"])
+        if not nxt:
+            log.warning("S%s's layout %s is not in the game's rotation: can't follow on", last["season"],
+                        last["config_id"])
+            break
+        bot.db.set_season(last["season"] + 1, nxt)
+        last = bot.db.latest_season_row()
+    cid = bot.db.season_config(running)
+    return cid if cid in rotation else None
+
+
+async def theory_posts(forum) -> list:
+    """A boss forum's theory posts (titles ending in 'Theory'): the open ones plus the latest 100 closed."""
+    guild = forum.guild
+    threads = [t for t in await guild.active_threads() if t.parent_id == forum.id]
+    try:
+        threads += [t async for t in forum.archived_threads(limit=100)]
+    except discord.HTTPException:
+        pass
+    return [t for t in threads if t.name.strip().lower().endswith("theory")]
+
+
+async def list_pins(ch) -> list:
+    res = ch.pins()
+    if hasattr(res, "__aiter__"):
+        return [m async for m in res]
+    return await res
+
+
+async def post_dividers(n: int, layouts: dict) -> list[str]:
+    """'# ↑ S115 M3 Map 1' pinned in every theory post of each boss that was live (L4–M3) in season n. A post
+    is skipped if it already has this divider or nobody has written in it since the last one."""
+    cid = bot.db.season_config(n)
+    if cid not in layouts:
+        log.warning("Dividers S%s: its layout (%s) isn't known", n, cid)
+        return []
+    guild = bot.get_guild(GUILD_ID)
+    ov = season.load_overrides(os.path.join(DATA_DIR, "season_names.json"))
+    by_boss: dict[str, list[str]] = {}
+    for p in LIVE_POSITIONS:
+        slot = layouts[cid].get(p)
+        if slot:
+            boss = season.boss_name(slot.get("boss_unit", ""), ov) or "?"
+            by_boss.setdefault(boss, []).append(f"{season.tier_label(p)} Map {slot.get('map') or '?'}")
+    done, forums = [], meta_forums(guild)
+    for boss, slots in by_boss.items():
+        forum = find_forum(forums, boss, ov)
+        if not forum:
+            done.append(f"⚠️ {boss}: forum not found")
+            continue
+        text = folders.divider_text(n, slots)
+        for t in await theory_posts(forum):
+            pins = await list_pins(t)
+            dividers = [m for m in pins if m.author.bot and (m.content or "").startswith(folders.DIVIDER_PREFIX)]
+            if any(m.content == text for m in dividers):
+                continue
+            since = max([m.id for m in dividers] + [t.id])
+            chat = [m async for m in t.history(after=discord.Object(since), limit=100) if not m.author.bot]
+            if not chat:
+                continue
+            msg = await t.send(text, allowed_mentions=NOMENTION)
+            try:
+                await msg.pin()
+                done.append(f"📌 {t.jump_url} `{text[2:]}`")
+            except discord.HTTPException:
+                done.append(f"⚠️ {t.jump_url}: posted but not pinned")
+    return done
+
+
+async def forget_gone_folders():
+    """A folder is forgotten only when Discord says its thread is deleted."""
+    for th in bot.db.folder_ids():
+        try:
+            await bot.fetch_channel(th)
+        except discord.NotFound:
+            bot.db.forget_folder(th)
+            log.info("Folder %s deleted in Discord: forgotten", th)
+        except discord.HTTPException:
+            pass
+
+
+class Forums:
+    """The boss forums and their posts, read once per hourly check."""
+
+    def __init__(self, guild, active):
+        self.guild, self.active = guild, active
+        self.forums = meta_forums(guild)
+        self.ov = season.load_overrides(os.path.join(DATA_DIR, "season_names.json"))
+        self._threads = {}
+
+    async def threads(self, forum):
+        """Open posts of a forum plus the latest 100 closed ones."""
+        if forum.id not in self._threads:
+            ts = [t for t in self.active if t.parent_id == forum.id]
+            try:
+                ts += [t async for t in forum.archived_threads(limit=100)]
+            except discord.HTTPException:
+                pass
+            self._threads[forum.id] = ts
+        return self._threads[forum.id]
+
+    async def theory_posts(self, forum):
+        """Titles ending in 'Theory': the pinned boss post first, then by name."""
+        posts = [t for t in await self.threads(forum) if t.name.strip().lower().endswith("theory")]
+        return sorted(posts, key=lambda t: (not t.flags.pinned, t.name.lower()))
+
+
+def post_link(guild, t, forum) -> str:
+    """':emoji: [Avatar Theory](link)': the emoji of the post's first non-tier tag (custom emoji only), or
+    the server emoji named in POST_EMOJIS for that post."""
+    applied = sorted(t.applied_tags, key=lambda x: sx.L_TIER_TAG.search(x.name) is not None)
+    tag = next((x for x in applied if x.emoji and x.emoji.id), None)
+    emoji = f"{tag.emoji} " if tag else ""
+    wanted = sx.POST_EMOJIS.get(t.name.strip())
+    if wanted:
+        e = discord.utils.get(guild.emojis, name=wanted)
+        if e:
+            emoji = f"{e} "
+    return f"{emoji}[{t.name.strip()}](https://discord.com/channels/{guild.id}/{t.id})"
+
+
+async def folder_teams(thread) -> list:
+    """[(team, 'thread/message')] for a folder without a team in its title: each team found in its runs,
+    linked to that team's best run (best first)."""
+    best = {}
+    me = bot.user.id
+    async for m in thread.history(limit=100):
+        if m.author.id == me and (folders.is_contents_text(m.content) or m.content.startswith(folders.BOTTOM_PREFIX)):
+            continue
+        run = folders.message_run(m)
+        team = run and sx.run_team(run["text"])
+        if not team:
+            continue
+        v = sx.damage_value(folders.parse_caption(run["text"])[0])
+        if team not in best or v > best[team][0]:
+            best[team] = (v, m.id)
+    return [(tm, f"{thread.id}/{msg}") for tm, (v, msg) in sorted(best.items(), key=lambda x: -x[1][0])]
+
+
+async def index_card(fx: Forums, pos: int, slot: dict, problems: list) -> discord.Embed:
+    label = season.tier_label(pos)
+    boss = season.boss_name(slot.get("boss_unit", ""), fx.ov) or "?"
+    forum = find_forum(fx.forums, boss, fx.ov)
+    posts = await fx.theory_posts(forum) if forum else []
+    boss_post = next((t for t in posts if t.flags.pinned), None)
+    sides = slot.get("sides", [])
+    side_units = [sides[0]["unit"] if len(sides) > 0 else None, sides[1]["unit"] if len(sides) > 1 else None]
+    rows = [("Boss", boss_post)] + [
+        (side, sx.side_post(posts, season.side_names(u, fx.ov)) if u else None)
+        for side, u in zip(("Left", "Right"), side_units)]
+    # this slot's open meta folders, each on the row whose boss it names
+    row_keys = []
+    for side, t in rows:
+        ks = {sx.norm(sx.theory_name(t.name))} if t else set()
+        if side == "Boss":
+            ks.add(sx.norm(boss))
+        else:
+            u = side_units[0 if side == "Left" else 1]
+            ks.update(sx.norm(n) for n in season.side_names(u, fx.ov) if u)
+        row_keys.append((side, {k for k in ks if k}))
+    found = {side: [] for side, _ in rows}
+    for t in sorted((t for t in await fx.threads(forum) if not t.archived), key=lambda t: t.id) if forum else []:
+        m = folders.FOLDER_TITLE.match(t.name.strip())
+        if not m or m.group(1) != label:
+            continue
+        side = sx.row_for_folder(m.group(2), row_keys)
+        team = (m.group(4) or "").strip()
+        if team:
+            found[side].append((team, t.id))
+        else:
+            found[side] += await folder_teams(t) or [("", t.id)]
+    lines = []
+    for side, t in rows:
+        if t:
+            lines.append(f"{side} {post_link(fx.guild, t, forum)}")
+        else:
+            problems.append(f"{label} {boss}: no {side.lower()} theory post found")
+        if found[side]:
+            lines.append(sx.meta_line(fx.guild.id, found[side]))
+    short = sx.theory_name(boss_post.name) if boss_post else boss
+    e = discord.Embed(title=sx.card_title(label, short, slot.get("map")), description="\n".join(lines) or boss,
+                      color=sx.LEGENDARY_BLUE if pos <= 5 else sx.MYTHIC_RED)
+    if slot.get("board"):
+        e.set_thumbnail(url=f"{sx.IMAGE_CDN}{slot['board']}_Visual.png")
+    return e
+
+
+def _key(e: discord.Embed):
+    return sx.card_key(e.title, e.description, e.color.value if e.color else None,
+                       e.thumbnail.url if e.thumbnail else None, e.footer.text if e.footer else None)
+
+
+async def update_index(n: int, slots: dict, fx: Forums) -> str:
+    """Keeps season n's message in #season-index up to date: edits it when anything changed, else posts it
+    (and removes the Librarian's message for the same season). Old seasons' messages stay. Like the
+    Librarian, it only sends a clean index: problems (e.g. a missing theory post) are reported instead."""
+    problems = []
+    cards = [await index_card(fx, p, slots[p], problems) for p in reversed(LIVE_POSITIONS) if p in slots]
+    content = f"S{n}"
+    ch = await bot.channel(SEASON_INDEX_CHANNEL_ID)
+    me = bot.user.id
+    recent = [m async for m in ch.history(limit=50)]
+    indexes = [m for m in recent if m.author.bot and sx.INDEX_CONTENT.fullmatch(m.content or "")]
+    season_of = lambda m: int(sx.INDEX_CONTENT.fullmatch(m.content).group(1))
+    mine = next((m for m in indexes if m.author.id == me and season_of(m) == n), None)
+    theirs = [m for m in indexes if m.author.id != me and season_of(m) == n]
+    shown = max((season_of(m) for m in indexes), default=None)
+    same = mine is not None and mine.content == content and [_key(e) for e in mine.embeds] == [_key(e) for e in cards]
+    if same:
+        return "up to date"
+    if not mine and shown and shown > n:
+        return f"not sent: the channel already shows S{shown}"
+    if problems:
+        key = "|".join(problems)
+        if _warned.get("index") != key:
+            _warned["index"] = key
+            await admin_note(f"⚠️ **#season-index S{n} not updated** until these are fixed:\n" +
+                             "\n".join(f"• {p}" for p in problems))
+        return "not sent: " + "; ".join(problems)
+    if mine:
+        await mine.edit(content=content, embeds=cards, allowed_mentions=NOMENTION)
+        return "edited"
+    await ch.send(content, embeds=cards, allowed_mentions=NOMENTION)
+    for m in theirs:  # the Librarian's message for this season: this one replaces it
+        try:
+            await m.delete()
+        except discord.HTTPException:
+            pass
+    return "posted"
+
+
+async def reopen_live_posts(slots: dict, fx: Forums) -> list[str]:
+    """Discord closes a forum post after a week without messages. The index season's theory posts and its
+    meta folders (tier + boss + map, with or without a team) are opened again, so the index links and the
+    contents posts keep working. Other closed posts are left alone."""
+    out = []
+    for p in LIVE_POSITIONS:
+        slot = slots.get(p)
+        if not slot:
+            continue
+        label = season.tier_label(p)
+        forum = find_forum(fx.forums, season.boss_name(slot.get("boss_unit", ""), fx.ov) or "?", fx.ov)
+        if not forum:
+            continue
+        keys = {(label, n, m) for n, m in season.slot_keys(slot, fx.ov)}
+        for t in await fx.threads(forum):
+            if not t.archived:
+                continue
+            title = folders.is_folder_title(t.name)
+            theory = t.name.strip().lower().endswith("theory")
+            folder = title and (title.group(1), season.norm(title.group(2)), int(title.group(3))) in keys
+            if theory or folder:
+                try:
+                    await t.edit(archived=False)
+                    out.append(t.name)
+                except discord.HTTPException as e:
+                    log.warning("Could not reopen %s: %s", t.name, e)
+    return out
+
+
+@tasks.loop(hours=1)
+async def season_loop():
+    """Hourly, like the Librarian's 'auto':
+      season running          → keep its #season-index message in sync; in its first 2 days also catch up
+                                last season's dividers if they were missed
+      2 h after a season ends → dividers for it, and the index for the next season
+    Every step is safe to repeat. Also: reopen the index season's theory posts and folders that Discord
+    closed, and forget deleted folders."""
+    try:
+        async with aiohttp.ClientSession() as http:
+            version = await season.config_version(http)
+            gb = (await season.game_config(http, version, os.path.join(DATA_DIR, "cache")))["guildBoss"]
+    except (season.GameError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("Season check: %s", e)
+        return
+    misc, rotation = gb["misc"], gb["guildBossSeasonConfigRotation"]
+    layouts = season.layouts_from_config(gb)
+    running, _ = season.season_clock(misc, SEASON_SLOT_OFFSET)
+    ensure_seasons(rotation, running)
+    start, end = season.season_times(misc, running, SEASON_SLOT_OFFSET)
+    now = time.time()
+    guild = bot.get_guild(GUILD_ID)
+    fx = Forums(guild, await guild.active_threads())
+
+    async def dividers(n):
+        if bot.db.season_config(n) and not bot.db.dividers_done(n):
+            done = await post_dividers(n, layouts)
+            bot.db.mark_dividers_done(n)
+            log.info("Dividers S%s: %d posted", n, len(done))
+            if done:
+                await admin_note(f"**S{n} ended: dividers pinned in the theory posts**\n" + "\n".join(done)[:1800])
+
+    if now >= end + ROLLOVER_DELAY_H * 3600:
+        await dividers(running)
+        shown = running + 1
+        if not bot.db.season_config(shown):
+            nxt = season.next_config(rotation, bot.db.season_config(running) or "")
+            if nxt:
+                bot.db.set_season(shown, nxt)
+    elif now >= end:
+        shown = None  # just ended: wait for the delay
+    else:
+        if now < start + 2 * 86400:
+            await dividers(running - 1)
+        shown = running
+    cid = bot.db.season_config(shown) if shown else None
+    if cid in layouts:
+        reopened = await reopen_live_posts(layouts[cid], fx)
+        if reopened:
+            log.info("Reopened: %s", ", ".join(reopened))
+            fx = Forums(guild, await guild.active_threads())  # see them as open
+        res = await update_index(shown, layouts[cid], fx)
+        log.info("Season index S%s: %s", shown, res)
+    elif shown:
+        log.warning("Season index S%s: its layout isn't known", shown)
+    await forget_gone_folders()
+
+
+@season_loop.before_loop
+async def _season_wait():
+    await bot.wait_until_ready()
 
 
 # ---------------------------------------------------------------- copy a destination's items to another

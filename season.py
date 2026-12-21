@@ -75,6 +75,26 @@ SIDES = {
     "GuildBoss1MiniBoss1TyranWarriorLeviathan": "Prime",
 }
 SIDE_KEYWORDS = [("tyranwarrior", "Prime")]  # same unit under other bosses' numbers
+# Other names a side boss goes by (ahriman.app names + the guild's short forms), for finding its theory post
+SIDE_ALIASES = {
+    "GuildBoss10MiniBoss1AdmecMarshall": ["Tan'Gida"],
+    "GuildBoss12MiniBoss1DarkaTerminator": ["Baraquiel"],
+    "GuildBoss4MiniBoss1OrksBigMek": ["Gibbascrapz", "Big Mek", "Mek"],
+    "GuildBoss4MiniBoss2OrksNob": ["Tanksmasha", "Nob"],
+    "GuildBoss6MiniBoss1TyranNeurothrope": ["Neuro"],
+    "GuildBoss6MiniBoss2TyranWingedPrime": ["WP"],
+    "GuildBoss7MiniBoss1AstraPrimarisPsy": ["Sibyll Devine"],
+    "GuildBoss7MiniBoss2AstraOrdnance": ["Thaddeus Noble"],
+    "GuildBoss3Minion3NecroMenhir": ["Triarchal Menhir", "Menhir"],
+    "GuildBoss1MiniBoss1TyranWarriorLeviathan": ["Tyranid Prime"],
+    "GuildBoss3Minion2NecroHapthatra": ["Hapthatra"],
+}
+
+
+def side_names(unit: str, ov: dict) -> list:
+    """Every name of a side boss: its folder name first, then the other names."""
+    first = side_name(unit, ov)
+    return [n for n in [first] + SIDE_ALIASES.get(unit, []) if n]
 
 
 def norm(text: str) -> str:
@@ -144,6 +164,19 @@ def season_clock(misc: dict, slot_offset: int, now: float | None = None):
         return k - slot_offset, first + (k + 1) * dur + buf
     except (KeyError, TypeError, ZeroDivisionError):
         return None, None
+
+
+def season_times(misc: dict, season: int, slot_offset: int):
+    """(start, end) of a season in epoch seconds: it starts bufferAfterSeasonEnd into its slot and ends
+    bufferBeforeSeasonEnd before the slot is over (the Librarian's season_times)."""
+    slot = misc["firstSeasonStart"] / 1000 + (season + slot_offset) * misc["seasonDuration"]
+    return (slot + misc.get("bufferAfterSeasonEnd", 0),
+            slot + misc["seasonDuration"] - misc.get("bufferBeforeSeasonEnd", 0))
+
+
+def next_config(rotation: list, config_id: str):
+    """The layout after config_id in the game's rotation (None if it isn't in the rotation any more)."""
+    return rotation[(rotation.index(config_id) + 1) % len(rotation)] if config_id in rotation else None
 
 
 def slot_keys(slot: dict, ov: dict) -> set:

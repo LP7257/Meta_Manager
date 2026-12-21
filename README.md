@@ -45,3 +45,18 @@ Paneelin **Season folders** -nappi (salasana `SEASON_PASSWORD`, oletus `admin1`)
 - Kansiot tehdään L4:stä ylöspäin (`SEASON_FIRST_TIER=L4` .env:ssä; L1 ottaa mukaan kaikki). Tagit: bossin tai sivubossin tagi (jos sivubossilla ei ole omaa, pääbossin) + Mythic M-kansioille / Legendary L-kansioille.
 - Vanhan kauden kansioiden sulkeminen ja Epic-postit tehdään vielä käsin.
 
+## Sisällysluettelot ja jakajat (Theory Librarianin työt)
+
+`LIBRARIAN_JOBS=1` .env:ssä käynnistää:
+- **15 min välein:** jokaisen boss-foorumin avoimen meta-kansion lukitus, kiinnitetty sisällysluettelo (`Runs` / `Other tiers`) ja `[↑ Contents]`-linkki loppuun. Tiedot ovat tietokannan tauluissa `folders` ja `folder_runs`. Tämän botin omat runit saavat damagen, tierin, seasonin ja variantin suoraan sen omasta tietokannasta, joten Managessa tehdyt muutokset näkyvät seuraavalla kierroksella.
+- **Tunnin välein:** kausikirjanpito (`seasons`) ja kauden loputtua (2 h viiveellä) jakajat `# ↑ S116 M3 Map 1` kiinnitettynä sen kauden bossien theory-postauksiin. Yhteenveto tulee admin-kanavalle.
+- **Tunnin välein:** `#season-index`-viesti (`S116` + kortti per L4–M3-tier: theory-postaukset, `↳ Meta`-linkit kansioihin tiimeittäin, kartta, sininen L / punainen M). Viesti muokataan vain kun jokin muuttui; Librarianin saman kauden viesti korvataan kerran. Kuten Librarian, botti ei lähetä indexiä jos theory-postaus puuttuu, vaan kertoo siitä admin-kanavalla. Kanava: `SEASON_INDEX_CHANNEL_ID` (oletus `1555161277418971136`).
+- **Tunnin välein:** indexin kauden theory-postaukset ja meta-kansiot, jotka Discord on sulkenut viikon hiljaisuuden jälkeen, avataan uudelleen. Vanhojen kausien kansiot jäävät kiinni.
+
+Käyttöönotto:
+1. Librarianin ajastimet pois päältä (Tani): `sudo systemctl disable --now tacticus-librarian.timer tacticus-librarian-folders.timer` (replay-ilmoitusten `tacticus-replay-alerts.timer` voi jäädä päälle)
+2. Librarianin `folders.json` (mieluiten VM:n uusin, muuten handoverin) kansioon `data/`. Botti lukee sen kerran tietokantaan ja nimeää sen `folders.json.imported`.
+3. `.env`: `LIBRARIAN_JOBS=1`, sitten `docker compose up -d --build`.
+
+Ensimmäisellä kierroksella botti poistaa Librarianin sisällysluettelot ja linkit ja postaa omansa (botti voi muokata vain omia viestejään). Jos Librarianilla on alle 40 min vanha viesti jossain kansiossa, botti odottaa ja ilmoittaa siitä admin-kanavalla.
+
