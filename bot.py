@@ -798,74 +798,46 @@ async def check_quietly(dest_id: int):
 # ---------------------------------------------------------------- info message (Components V2)
 INFO_SECTIONS = [
     "## Threads/Destinations\n"
-    "A destination is a forum thread that holds an ordered list of **runs**, **notes** and **posts by "
-    "others**. The panel and every menu list them in reverse alphabetical order (M3 before M1 before L5).\n"
-    "• **Create a thread** – pick a forum, name a thread, optionally set tags and an image for the first post.\n"
-    "• **Edit a thread** – rename it, change its tags or image, switch **WIP** on or off. WIP shows as 🚧 on "
-    "the panel and in the menus only; the thread's name is not changed.\n"
-    "• **Copy a thread** – copies the items of one destination to the end of another (all, or picked "
-    "ones). The copies are independent: editing or deleting one never touches the other.\n"
-    "• **Link a thread** – adopt a thread someone made by hand / theory librarian, optionally importing its posts.\n"
-    "• **Unlink a thread** – only stops routing; nothing is deleted.",
+    "A destination is a forum thread holding an ordered list of **runs**, **notes** and **posts by others**. "
+    "The panel and menus list them in reverse alphabetical order.\n"
+    "• **Create a thread** – forum, name, optional tags and first-post image.\n"
+    "• **Edit a thread** – rename, tags, image, **WIP** on/off (🚧 on the panel and in menus only, not in the "
+    "thread name).\n"
+    "• **Copy a thread** – copies items (all or picked) to the end of another destination; copies are independent.\n"
+    "• **Link a thread** – adopt a thread made by hand, optionally importing its posts.\n"
+    "• **Unlink a thread** – stops routing; nothing is deleted.",
 
-    "## Runs\n"
-    "**Add run** → pick the destination → Damage, Tier, Season, Variant, Notes → upload the video in this channel "
-    "within 5 minutes. Write a number as the upload's text to insert the run at that position (empty = "
-    "last).\n"
-    "Every run is posted as:\n"
-    "```\n-# Tier - Damage - Season\n**Variant**\n\nNotes\n```"
-    "Tier is filled in from the folder name (`M3 Lion 1` → `M3`) and can be changed. Season (`SXXX`) is filled "
-    "in automatically and goes up by one every 14 days. Variant and notes are optional. Notes keep your line "
-    "breaks exactly as typed.",
-
-    "## Notes\n"
-    "**Add note/pic** adds text, images, videos or any mix of them (up to 10 files, text optional). Notes "
-    "live in the same ordered list as runs, so they can be placed, edited, moved and reordered just like "
-    "runs. Big videos are compressed automatically.",
+    "## Runs and notes\n"
+    "**Add run** → destination → Damage, Tier, Season, Variant, Notes → upload the video here within 5 min "
+    "(a number as its text = insert at that position). Posted as `-# Tier - Damage - Season` / **Variant** / "
+    "Notes. Tier comes from the folder name (`M3 Lion 1` → `M3`), Season goes up every 14 days.\n"
+    "**Add note/pic** adds text and up to 10 files, placed in the same list as runs. Big videos are compressed.",
 
     "## Posts by others\n"
-    "Whatever a person posts in a destination thread (a forwarded message, a screenshot, a comment) is "
-    "taken into the list automatically, at the end, also when it was posted while the bot was offline. "
-    "From then on it can be moved, reordered and deleted like any other item, and its text can be edited "
-    "freely in **Manage**. Posts by bots (the Theory Librarian's contents post and its ↑ Contents link) are "
-    "never taken. The automatic part can be switched off per destination in **Edit a thread → Auto-take "
-    "posts**.\n"
-    "The bot needs **Manage Messages** in the forum to delete the originals when it re-posts them. Forwards "
-    "are re-posted as normal messages (text and files).",
+    "Whatever a person posts in a destination thread is taken into the list automatically (also while the "
+    "bot was offline) and can then be moved, reordered, edited and deleted. Bots' posts are never taken. "
+    "Switch off per destination in **Edit a thread → Auto-take posts**. Needs **Manage Messages**.",
 
     "## Order\n"
-    "**Manage runs** lists the items that are in the thread right now, as `variant - damage`, and edits, moves "
-    "or deletes a single item. **Reorder** rearranges the whole list; press **Apply** and the bot re-posts "
-    "everything from the first changed position, then deletes the old posts. Re-posting creates new "
-    "messages, so their links change.\n"
-    "A post deleted by hand in Discord drops off the list by itself; its copy stays in the archive channel "
-    "until **Clear all**.",
-
-    "## After publishing\n"
-    "You get a private message listing the new post links in order, as `# variant - damage link`, "
-    "followed by the reminder to update the meta runs on the website.",
+    "**Manage runs** lists what is in the thread now as `variant - damage` and edits, moves or deletes one "
+    "item. **Reorder** rearranges the list; **Apply** re-posts from the first changed position (links change). "
+    "A post deleted by hand drops off the list; its archive copy stays until **Clear all**.",
 
     "## Season folders\n"
-    "**Season folders** (password) reads the next season from the game itself (no game install needed) and "
-    "shows the folders it would make: L4–M3, the boss and both side bosses, each with its "
-    "own map number (`M3 Lion 1`, `M3 Forcas 3`). Nothing happens until you press **Create folders**. New "
-    "folders get the map image, the boss and tier tags and are locked; a closed folder with the same name "
-    "is opened again instead. All of them are linked here. Run it in the last days of a season.",
+    "**Season folders** (password) reads the next season from the game and previews the L4–M3 folders: boss "
+    "and both side bosses, each with its map number (`M3 Forcas 3`). **Create folders** makes them with the "
+    "map image, boss and tier tags, locked (a closed folder with the same name is reopened) and links them here.",
 
-    "## Contents posts, season index and dividers\n"
-    "Every 15 min the bot keeps a pinned **contents post** in every open meta folder (`Runs` / `Other tiers`, "
-    "each line `damage tier variant season` linking the video) and an `↑ Contents` link at the bottom, and "
-    "locks the folder. Every hour it keeps this season's message in **#season-index** up to date (a card per "
-    "L4–M3 tier with the theory posts and `↳ Meta` folder links) and opens again the season's theory posts "
-    "and folders that Discord closed for inactivity. When a season ends it pins `# ↑ S115 M3 Map 1` in the "
-    "theory posts of that season's bosses and posts the next season's index. These were the Theory "
-    "Librarian's jobs; they run when `LIBRARIAN_JOBS=1`.",
+    "## Contents, season index, dividers\n"
+    "With `LIBRARIAN_JOBS=1`: every 15 min a pinned **contents post** and `↑ Contents` link in each open meta "
+    "folder; hourly the **#season-index** message, reopening this season's theory posts and folders that "
+    "Discord closed, and at season end `# ↑ S115 M3 Map 1` pinned in the theory posts.",
 
     "## Good to know\n"
-    "• **Clear all** (password) is for a new season: the bot forgets every thread and the archive and "
-    "database are emptied. Threads and their posts stay in Discord and can be linked again later.\n"
-    "• The archive channel is the bot's memory. Never delete messages there.\n"
-    "• Videos over the size limit (`MAX_UPLOAD_MB`) are compressed automatically.\n"
+    "• After publishing you get a DM with the new links (`# variant - damage link`).\n"
+    "• **Clear all** (password) is for a new season: the bot forgets every thread and empties the archive and "
+    "database. Threads stay in Discord.\n"
+    "• The archive channel is the bot's memory: never delete messages there.\n"
     "• The bot only works in this channel; channel permissions decide who can use it.",
 ]
 
